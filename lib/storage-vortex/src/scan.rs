@@ -84,7 +84,8 @@ pub(crate) struct ScanOptions {
 ///   are dropped;
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
-/// When the view's order is known, every partition declares it (see [`declared_ordering`]).
+/// When the view's order is known, every partition declares it (see [`declared_ordering`]); an
+/// index's order (`Posg`, `Ospg`) only for a view on file.
 /// The dynamic filters only narrow the scan: they are never evaluated, so the scan answers
 /// `PushedDown::No` for them.
 #[derive(Clone)]
@@ -140,12 +141,14 @@ impl VortexQuadScanExec {
             &schema,
             &resolved.outputs,
         ));
-        let ordering = declared_ordering(
-            view_statistics.sort_order,
-            &resolved,
-            &schema,
-            declare_order_enabled(),
-        );
+        // The order is declared now, but the keeps run at the first poll. A keep may read an
+        // in-memory view an index serves in base order (see `ensure_order`): that still holds
+        // `Spog`, but not the index's order, which is only declared for a view on file.
+        let order = view_statistics
+            .sort_order
+            .filter(|order| *order == SortOrder::Spog || view_statistics.file_backed);
+        let ordering =
+            declared_ordering(order, &resolved, &schema, declare_order_enabled());
         let partitions =
             partition_count(options.target_partitions, view_statistics.rows.upper_bound);
         let properties = plan_properties(&schema, ordering.as_ref(), partitions);
@@ -315,7 +318,8 @@ impl FirstPoll {
 ///
 /// Keeps, windows and partitions keep a view's order, but for one case vortex-rdf documents: an
 /// in-memory view an index serves, whose kept column neither the base's code cache nor the
-/// index's probes read, is kept in base order. Its rows must not be emitted as ordered.
+/// index's probes read, is kept in base order. Its rows must not be emitted as ordered. As the
+/// scan declares no index order for an in-memory view, this is a safety net.
 fn ensure_order(parts: &[VortexRdfStore], order: SortOrder) -> DFResult<()> {
     for part in parts {
         let statistics = part.view_statistics().map_err(vortex_error)?;
@@ -1222,6 +1226,38 @@ mod tests {
             assert_eq!(fixture.rows(Arc::clone(&reset)).await, rows, "{kind:?}");
             assert_eq!(metric(&reset, "keeps_applied"), Some(1), "{kind:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn index_orders_are_declared_only_on_file() {
+        let fixture = Fixture::from_nquads(
+            &generated_nquads(10_000),
+            FixtureStore::Resident,
+            vec![IndexType::SecondaryByCopy],
+        )
+        .await;
+        let mut index_ordered = 0;
+        for active_graph in [ActiveGraph::DefaultGraph, ActiveGraph::AllGraphs] {
+            let scanned = pattern(active_graph, None, "?s", "<http://ex/p1>", "?o");
+            let plan = fixture.scan(&scanned, None).await;
+            let statistics = &scan_of(&plan).view_statistics;
+            assert!(!statistics.file_backed, "{scanned:?}");
+            let declared = plan.properties().output_ordering().is_some();
+            match statistics.sort_order {
+                // A keep may read an in-memory view an index serves in base order.
+                Some(SortOrder::Posg | SortOrder::Ospg) => {
+                    index_ordered += 1;
+                    assert!(!declared, "{scanned:?}");
+                }
+                // A keep that falls back to base order still holds `Spog`.
+                Some(SortOrder::Spog) => {
+                    assert_eq!(declared, declare_order_enabled(), "{scanned:?}");
+                }
+                None => assert!(!declared, "{scanned:?}"),
+            }
+        }
+        // Over all graphs, `index:posg` serves the pattern in memory too.
+        assert!(index_ordered > 0, "no in-memory view in an index's order");
     }
 
     #[tokio::test]
