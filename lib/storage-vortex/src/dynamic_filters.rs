@@ -1,0 +1,442 @@
+//! Translation of DataFusion's hash-join dynamic filters into vortex-rdf [`Keep`]s.
+//!
+//! `HashJoinExec` pushes the following filters to the probe side:
+//! - `CollectLeft`: `col >= min AND col <= max AND col IN (SET) ([..])` (the IN list is missing if
+//!   the build side has too many distinct values).
+//! - `Partitioned`: `CASE hash(col) % n WHEN 0 THEN <filter of partition 0> ... ELSE false END`.
+//!   A row matches the filter of at most one partition.
+//!
+//! Anything that is not understood is ignored, as keeps only need to be necessary conditions.
+
+use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, Literal,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use vortex_rdf_core::{Keep, QuadColumn, TermCode};
+
+/// The maximum number of values of an IN list that becomes a [`Keep::set`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const KEEP_SET_CAP: usize = 4096;
+
+/// Returns whether `expr` contains a [`DynamicFilterPhysicalExpr`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    !dynamic_filters(expr).is_empty()
+}
+
+/// Returns the keeps implied by the current values of the dynamic filters inside `filters`.
+///
+/// `columns` maps the output field names of the scan to quad columns.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn keeps_from_dynamic_filters(
+    filters: &[Arc<dyn PhysicalExpr>],
+    columns: &HashMap<String, QuadColumn>,
+) -> datafusion::common::Result<Vec<(QuadColumn, Keep)>> {
+    let mut constraints = Constraints::default();
+    for filter in filters {
+        for dynamic in dynamic_filters(filter) {
+            let Some(dynamic) = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>()
+            else {
+                continue;
+            };
+            let current = dynamic.current()?;
+            constraints = constraints.and(constraints_of(&current));
+        }
+    }
+
+    let mut keeps = Vec::new();
+    for (name, constraint) in constraints.0 {
+        let Some(column) = columns.get(&name) else {
+            continue;
+        };
+        if let Some(keep) = constraint.into_keep() {
+            keeps.push((*column, keep));
+        }
+    }
+    keeps.sort_by_key(|(column, _)| *column as u8);
+    Ok(keeps)
+}
+
+/// Returns the dynamic filters inside `expr`, outermost first.
+fn dynamic_filters(expr: &Arc<dyn PhysicalExpr>) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut filters = Vec::new();
+    // The closure never fails.
+    let _ = expr.apply(|expr| {
+        if expr.is::<DynamicFilterPhysicalExpr>() {
+            filters.push(Arc::clone(expr));
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    filters
+}
+
+/// A necessary condition on the values of one column.
+#[derive(Debug, Clone, Default)]
+struct Constraint {
+    /// Inclusive bounds.
+    range: Option<(i64, i64)>,
+    /// The allowed values, sorted and deduplicated.
+    set: Option<Vec<i64>>,
+}
+
+impl Constraint {
+    fn and(self, other: Constraint) -> Constraint {
+        let range = match (self.range, other.range) {
+            (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
+            (range, None) | (None, range) => range,
+        };
+        let set = match (self.set, other.set) {
+            (Some(a), Some(b)) => Some(
+                a.into_iter()
+                    .filter(|value| b.binary_search(value).is_ok())
+                    .collect(),
+            ),
+            (set, None) | (None, set) => set,
+        };
+        let set = match (set, range) {
+            (Some(set), Some((lo, hi))) => Some(
+                set.into_iter()
+                    .filter(|value| (lo..=hi).contains(value))
+                    .collect(),
+            ),
+            (set, _) => set,
+        };
+        Constraint { range, set }
+    }
+
+    fn into_keep(self) -> Option<Keep> {
+        if let Some(set) = self.set
+            && set.len() <= KEEP_SET_CAP
+        {
+            return Some(Keep::set(
+                set.into_iter()
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as TermCode),
+            ));
+        }
+        let (lo, hi) = self.range?;
+        Some(Keep::range(
+            lo.max(0) as TermCode..(hi.max(-1) + 1) as TermCode,
+        ))
+    }
+}
+
+/// The constraints of the columns of an expression.
+#[derive(Debug, Clone, Default)]
+struct Constraints(HashMap<String, Constraint>);
+
+impl Constraints {
+    fn and(mut self, other: Constraints) -> Constraints {
+        for (name, constraint) in other.0 {
+            let merged = match self.0.remove(&name) {
+                Some(existing) => existing.and(constraint),
+                None => constraint,
+            };
+            self.0.insert(name, merged);
+        }
+        self
+    }
+
+    fn single(name: &str, constraint: Constraint) -> Constraints {
+        Constraints(HashMap::from([(name.to_owned(), constraint)]))
+    }
+}
+
+/// Returns the constraints that every row matching `expr` fulfills.
+fn constraints_of(expr: &Arc<dyn PhysicalExpr>) -> Constraints {
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        if *binary.op() == Operator::And {
+            return constraints_of(binary.left()).and(constraints_of(binary.right()));
+        }
+        return bound(binary).unwrap_or_default();
+    }
+    if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        return in_list_constraints(in_list).unwrap_or_default();
+    }
+    if let Some(case) = expr.downcast_ref::<CaseExpr>() {
+        return case_constraints(case);
+    }
+    Constraints::default()
+}
+
+fn int64(expr: &Arc<dyn PhysicalExpr>) -> Option<i64> {
+    match expr.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Int64(value) => *value,
+        _ => None,
+    }
+}
+
+/// Translates `col op literal` and `literal op col`.
+fn bound(binary: &BinaryExpr) -> Option<Constraints> {
+    let (column, value, op) = if let Some(column) = binary.left().downcast_ref::<Column>()
+    {
+        (column, int64(binary.right())?, *binary.op())
+    } else {
+        let column = binary.right().downcast_ref::<Column>()?;
+        let mirrored = match binary.op() {
+            Operator::Gt => Operator::Lt,
+            Operator::GtEq => Operator::LtEq,
+            Operator::Lt => Operator::Gt,
+            Operator::LtEq => Operator::GtEq,
+            _ => return None,
+        };
+        (column, int64(binary.left())?, mirrored)
+    };
+    let range = match op {
+        Operator::GtEq => (value, i64::MAX),
+        Operator::Gt => (value.saturating_add(1), i64::MAX),
+        Operator::LtEq => (i64::MIN, value),
+        Operator::Lt => (i64::MIN, value.saturating_sub(1)),
+        _ => return None,
+    };
+    Some(Constraints::single(
+        column.name(),
+        Constraint {
+            range: Some(range),
+            set: None,
+        },
+    ))
+}
+
+fn in_list_constraints(in_list: &InListExpr) -> Option<Constraints> {
+    if in_list.negated() {
+        return None;
+    }
+    let column = in_list.expr().downcast_ref::<Column>()?;
+    let mut values = Vec::new();
+    for value in in_list.list() {
+        match value.downcast_ref::<Literal>()?.value() {
+            ScalarValue::Int64(Some(value)) => values.push(*value),
+            // A null value never matches.
+            ScalarValue::Int64(None) => {}
+            _ => return None,
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    Some(Constraints::single(
+        column.name(),
+        Constraint {
+            range: None,
+            set: Some(values),
+        },
+    ))
+}
+
+fn is_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>()
+        .is_some_and(|literal| literal.value() == &ScalarValue::Boolean(Some(false)))
+}
+
+/// A row matches at most one branch, so a column is restricted to the union of its branches'
+/// constraints, if every branch constrains it.
+fn case_constraints(case: &CaseExpr) -> Constraints {
+    let branches = case
+        .when_then_expr()
+        .iter()
+        .map(|(_, then)| then)
+        .chain(case.else_expr())
+        .filter(|branch| !is_false(branch))
+        .map(constraints_of)
+        .collect::<Vec<_>>();
+    let Some((first, rest)) = branches.split_first() else {
+        return Constraints::default();
+    };
+
+    let mut result = Constraints::default();
+    for name in first.0.keys() {
+        let parts = std::iter::once(first)
+            .chain(rest)
+            .map(|branch| branch.0.get(name))
+            .collect::<Option<Vec<_>>>();
+        let Some(parts) = parts else {
+            continue;
+        };
+
+        let set = parts
+            .iter()
+            .map(|part| part.set.as_ref())
+            .collect::<Option<Vec<_>>>()
+            .map(|sets| {
+                let mut union = sets.into_iter().flatten().copied().collect::<Vec<_>>();
+                union.sort_unstable();
+                union.dedup();
+                union
+            });
+        let range = parts
+            .iter()
+            .map(|part| part.range)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|ranges| {
+                ranges
+                    .into_iter()
+                    .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+            });
+        if set.is_some() || range.is_some() {
+            result.0.insert(name.clone(), Constraint { range, set });
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::expressions::{NotExpr, col, in_list, lit};
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Field::new("subject", DataType::Int64, true),
+            Field::new("object", DataType::Int64, true),
+            Field::new("other", DataType::Int64, true),
+        ])
+    }
+
+    fn columns() -> HashMap<String, QuadColumn> {
+        HashMap::from([
+            ("subject".to_owned(), QuadColumn::S),
+            ("object".to_owned(), QuadColumn::O),
+        ])
+    }
+
+    fn c(name: &str) -> Arc<dyn PhysicalExpr> {
+        col(name, &schema()).unwrap()
+    }
+
+    fn int(value: i64) -> Arc<dyn PhysicalExpr> {
+        lit(value)
+    }
+
+    fn bin(
+        l: Arc<dyn PhysicalExpr>,
+        op: Operator,
+        r: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(l, op, r))
+    }
+
+    fn and(l: Arc<dyn PhysicalExpr>, r: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+        bin(l, Operator::And, r)
+    }
+
+    fn within(name: &str, lo: i64, hi: i64) -> Arc<dyn PhysicalExpr> {
+        and(
+            bin(c(name), Operator::GtEq, int(lo)),
+            bin(c(name), Operator::LtEq, int(hi)),
+        )
+    }
+
+    fn is_in(name: &str, values: impl IntoIterator<Item = i64>) -> Arc<dyn PhysicalExpr> {
+        in_list(
+            c(name),
+            values.into_iter().map(int).collect(),
+            &false,
+            &schema(),
+        )
+        .unwrap()
+    }
+
+    fn dynamic(expr: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+        let filter =
+            DynamicFilterPhysicalExpr::new(vec![c("subject"), c("object")], lit(true));
+        filter.update(expr).unwrap();
+        Arc::new(filter)
+    }
+
+    fn keeps(expr: Arc<dyn PhysicalExpr>) -> Vec<(QuadColumn, Keep)> {
+        keeps_from_dynamic_filters(&[dynamic(expr)], &columns()).unwrap()
+    }
+
+    fn case(branches: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+        let when_then = branches
+            .into_iter()
+            .enumerate()
+            .map(|(i, then)| (int(i as i64), then))
+            .collect();
+        Arc::new(
+            CaseExpr::try_new(
+                Some(bin(c("subject"), Operator::Modulo, int(2))),
+                when_then,
+                Some(lit(false)),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn bounds_become_a_range() {
+        assert_eq!(
+            keeps(within("subject", 5, 9)),
+            vec![(QuadColumn::S, Keep::Range(5, 10))]
+        );
+    }
+
+    #[test]
+    fn in_lists_become_sets() {
+        assert_eq!(
+            keeps(is_in("object", [7, 3, 7])),
+            vec![(QuadColumn::O, Keep::set([3, 7]))]
+        );
+    }
+
+    #[test]
+    fn sets_win_over_bounds() {
+        let expr = and(within("subject", 1, 9), is_in("subject", [2, 4, 11]));
+        assert_eq!(keeps(expr), vec![(QuadColumn::S, Keep::set([2, 4]))]);
+    }
+
+    #[test]
+    fn partitioned_case_unions_branches() {
+        let sets = case(vec![is_in("subject", [1, 2]), is_in("subject", [5])]);
+        assert_eq!(keeps(sets), vec![(QuadColumn::S, Keep::set([1, 2, 5]))]);
+
+        let ranges = case(vec![within("subject", 1, 2), within("subject", 5, 6)]);
+        assert_eq!(keeps(ranges), vec![(QuadColumn::S, Keep::Range(1, 7))]);
+    }
+
+    #[test]
+    fn untranslatable_filters_are_ignored() {
+        let over_cap = and(within("subject", 0, 4096), is_in("subject", 0..=4096));
+        assert_eq!(keeps(over_cap), vec![(QuadColumn::S, Keep::Range(0, 4097))]);
+        assert_eq!(keeps(is_in("other", [1])), vec![]);
+        assert_eq!(keeps(Arc::new(NotExpr::new(is_in("subject", [1])))), vec![]);
+        assert_eq!(keeps(lit(true)), vec![]);
+    }
+
+    #[test]
+    fn reads_the_current_value() {
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![c("subject")],
+            lit(true),
+        ));
+        let expr: Arc<dyn PhysicalExpr> = Arc::clone(&filter) as _;
+        let filters = [expr];
+        assert_eq!(
+            keeps_from_dynamic_filters(&filters, &columns()).unwrap(),
+            vec![]
+        );
+        filter.update(is_in("subject", [3])).unwrap();
+        assert_eq!(
+            keeps_from_dynamic_filters(&filters, &columns()).unwrap(),
+            vec![(QuadColumn::S, Keep::set([3]))]
+        );
+    }
+
+    #[test]
+    fn ignores_static_filters() {
+        let expr = bin(c("subject"), Operator::Eq, int(3));
+        assert!(!contains_dynamic_filter(&expr));
+        assert_eq!(
+            keeps_from_dynamic_filters(&[expr], &columns()).unwrap(),
+            vec![]
+        );
+        assert!(contains_dynamic_filter(&dynamic(lit(true))));
+    }
+}

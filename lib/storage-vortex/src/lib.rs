@@ -2,6 +2,7 @@
 
 mod convert;
 mod dictionary;
+mod dynamic_filters;
 mod error;
 mod pattern;
 mod scan;
