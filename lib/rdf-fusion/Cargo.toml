@@ -11,7 +11,7 @@ repository.workspace = true
 documentation = "https://docs.rs/rdf-fusion"
 description = "An embeddable SPARQL engine built on Apache DataFusion"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 
 [dependencies]
 datafusion.workspace = true

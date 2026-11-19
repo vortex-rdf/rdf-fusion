@@ -80,6 +80,26 @@ impl VortexObjectIdDictionary {
         &self,
         codes: &[TermCode],
     ) -> Result<Vec<Term>, VortexStorageError> {
+        let (distinct, slots) = self.decode_distinct(codes).await?;
+        slots
+            .into_iter()
+            .map(|slot| {
+                distinct
+                    .get(slot)
+                    .cloned()
+                    .ok_or(VortexStorageError::Corrupt(
+                        "a distinct code has no decoded term",
+                    ))
+            })
+            .collect()
+    }
+
+    /// The terms of the distinct `codes` (in order of first appearance), and for each of
+    /// `codes` the position of its term among them.
+    async fn decode_distinct(
+        &self,
+        codes: &[TermCode],
+    ) -> Result<(Vec<Term>, Vec<usize>), VortexStorageError> {
         let mut distinct: Vec<TermCode> = Vec::new();
         let mut slot_of: HashMap<TermCode, usize> = HashMap::new();
         let slots: Vec<usize> = codes
@@ -92,7 +112,7 @@ impl VortexObjectIdDictionary {
             })
             .collect();
 
-        let mut spellings: Vec<Option<Term>> = vec![None; distinct.len()];
+        let mut terms: Vec<Option<Term>> = vec![None; distinct.len()];
         let mut failure: Option<VortexStorageError> = None;
         self.reader
             .decode_many_with(&distinct, |i, spelling| {
@@ -102,7 +122,7 @@ impl VortexObjectIdDictionary {
                 match spelling {
                     None => failure = Some(VortexStorageError::UnknownCode(distinct[i])),
                     Some(spelling) => match Term::from_str(spelling) {
-                        Ok(term) => spellings[i] = Some(term),
+                        Ok(term) => terms[i] = Some(term),
                         Err(e) => {
                             failure = Some(VortexStorageError::InvalidSpelling {
                                 spelling: spelling.to_owned(),
@@ -117,14 +137,15 @@ impl VortexObjectIdDictionary {
             return Err(failure);
         }
 
-        Ok(slots
+        let terms = terms
             .into_iter()
-            .map(|slot| {
-                spellings[slot]
-                    .clone()
-                    .expect("every distinct code decoded")
+            .map(|term| {
+                term.ok_or(VortexStorageError::Corrupt(
+                    "vortex-rdf skipped a code of the decode callback",
+                ))
             })
-            .collect())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((terms, slots))
     }
 }
 
@@ -161,16 +182,19 @@ impl ObjectIdDictionary for VortexObjectIdDictionary {
         let ids = int64_ids(array)?;
         let codes: Vec<TermCode> =
             ids.iter().flatten().map(|id| id as TermCode).collect();
-        let terms = self.decode_terms(&codes).await?;
+        let (distinct, slots) = self.decode_distinct(&codes).await?;
 
-        let mut terms = terms.iter();
+        let mut slots = slots.into_iter();
         let mut builder = PlainTermArrayElementBuilder::with_capacity(ids.len());
         for id in ids.iter() {
             match id {
                 None => builder.append_null(),
-                Some(_) => builder.append_term(
-                    terms.next().expect("one term per non-null id").as_ref(),
-                ),
+                Some(_) => {
+                    let term = slots.next().and_then(|slot| distinct.get(slot)).ok_or(
+                        VortexStorageError::Corrupt("a non-null id has no decoded term"),
+                    )?;
+                    builder.append_term(term.as_ref());
+                }
             }
         }
         Ok(builder.finish())

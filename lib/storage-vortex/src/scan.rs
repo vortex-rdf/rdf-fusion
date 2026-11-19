@@ -5,7 +5,9 @@ use crate::convert::{codes_to_ids, equality_mask, graph_codes_to_ids};
 use crate::dynamic_filters::{contains_dynamic_filter, keeps_from_dynamic_filters};
 use crate::ordering::{declare_order_enabled, declared_ordering};
 use crate::pattern::ResolvedPattern;
-use crate::statistics::{partition_count, partition_share, scan_statistics};
+use crate::statistics::{
+    limit_statistics, partition_count, partition_share, scan_statistics,
+};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -56,6 +58,10 @@ const VORTEX_WAIT: &str = "vortex_wait";
 const KEEPS_APPLIED: &str = "keeps_applied";
 /// The metric counting the codes of the first poll's set keeps.
 const KEEP_SET_CODES: &str = "keep_set_codes";
+/// The metric summing the widths (`hi - lo`, saturating) of the first poll's range keeps.
+const KEEP_RANGE_CODES: &str = "keep_range_codes";
+/// The metric counting the keeps of the first poll that were skipped, as they prune nothing.
+const KEEPS_SKIPPED: &str = "keeps_skipped";
 /// The metric counting the windows of the first poll (one at most).
 const WINDOW_APPLIED: &str = "window_applied";
 
@@ -66,6 +72,8 @@ pub(crate) struct ScanOptions {
     pub batch_size: usize,
     /// The partitions to aim for (see [`partition_count`]).
     pub target_partitions: usize,
+    /// The fewest rows worth a partition of their own.
+    pub min_rows_per_partition: NonZeroUsize,
 }
 
 /// Scans the quads of a matched vortex-rdf view as `Int64` object ids.
@@ -99,6 +107,8 @@ pub struct VortexQuadScanExec {
     default_graph: Option<TermCode>,
     schema: SchemaRef,
     options: ScanOptions,
+    /// The id of the dictionary that the scan's ids are codes of.
+    dictionary_id: u64,
     /// The view's statistics, taken at planning.
     view_statistics: ViewStatistics,
     statistics: Arc<Statistics>,
@@ -125,6 +135,7 @@ impl VortexQuadScanExec {
         resolved: ResolvedPattern,
         schema: SchemaRef,
         default_graph: Option<TermCode>,
+        dictionary_id: u64,
         options: ScanOptions,
     ) -> Result<Self, VortexStorageError> {
         debug_assert!(
@@ -149,8 +160,11 @@ impl VortexQuadScanExec {
             .filter(|order| *order == SortOrder::Spog || view_statistics.file_backed);
         let ordering =
             declared_ordering(order, &resolved, &schema, declare_order_enabled());
-        let partitions =
-            partition_count(options.target_partitions, view_statistics.rows.upper_bound);
+        let partitions = partition_count(
+            options.target_partitions,
+            view_statistics.rows.upper_bound,
+            options.min_rows_per_partition,
+        );
         let properties = plan_properties(&schema, ordering.as_ref(), partitions);
         Ok(Self {
             pattern,
@@ -159,6 +173,7 @@ impl VortexQuadScanExec {
             default_graph,
             schema,
             options,
+            dictionary_id,
             view_statistics,
             statistics,
             ordering,
@@ -201,10 +216,18 @@ impl VortexQuadScanExec {
 
     /// The statistics of `partition` (`None` for all), a fair share of the scan's.
     fn statistics_of(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
+        let statistics = match self.fetch {
+            Some(fetch) => Arc::new(limit_statistics(
+                &self.statistics,
+                fetch,
+                self.schema.fields().len() * size_of::<i64>(),
+            )),
+            None => Arc::clone(&self.statistics),
+        };
         match partition {
-            None => Ok(Arc::clone(&self.statistics)),
+            None => Ok(statistics),
             Some(partition) if partition < self.partitions => {
-                Ok(Arc::new(partition_share(&self.statistics, self.partitions)))
+                Ok(Arc::new(partition_share(&statistics, self.partitions)))
             }
             Some(partition) => internal_err!(
                 "VortexQuadScanExec has {} partitions, but the statistics of partition {partition} were requested",
@@ -233,8 +256,11 @@ impl VortexQuadScanExec {
             declared_from: self.ordering.as_ref().and(self.view_statistics.sort_order),
             keeps_applied: counter(KEEPS_APPLIED),
             keep_set_codes: counter(KEEP_SET_CODES),
+            keep_range_codes: counter(KEEP_RANGE_CODES),
+            keeps_skipped: counter(KEEPS_SKIPPED),
             window_applied: counter(WINDOW_APPLIED),
             vortex_wait,
+            code_bounds: self.view_statistics.code_bounds,
         }
     }
 }
@@ -275,8 +301,12 @@ struct FirstPoll {
     declared_from: Option<SortOrder>,
     keeps_applied: Count,
     keep_set_codes: Count,
+    keep_range_codes: Count,
+    keeps_skipped: Count,
     window_applied: Count,
     vortex_wait: Time,
+    /// The view's code bounds at planning, per quad column.
+    code_bounds: [Option<(TermCode, TermCode)>; 4],
 }
 
 impl FirstPoll {
@@ -286,6 +316,14 @@ impl FirstPoll {
         // subject locates without a read, narrows first.
         let mut keeps = keeps_from_dynamic_filters(&self.dynamic_filters, &self.columns)?;
         keeps.extend(self.graph_keep.map(|keep| (QuadColumn::G, keep)));
+
+        // A range that covers all the codes of its column admits every row: reading the column
+        // to apply it would prune nothing. Skipping a keep is always safe, as keeps only prune.
+        let before = keeps.len();
+        keeps.retain(|(column, keep)| {
+            !covers_bounds(keep, self.code_bounds[*column as usize])
+        });
+        self.keeps_skipped.add(before - keeps.len());
 
         let mut view = self.view;
         if !keeps.is_empty() {
@@ -299,6 +337,15 @@ impl FirstPoll {
                     })
                     .sum(),
             );
+            self.keep_range_codes.add(
+                keeps
+                    .iter()
+                    .map(|(_, keep)| match keep {
+                        Keep::Set(_) => 0,
+                        Keep::Range(lo, hi) => hi.saturating_sub(*lo) as usize,
+                    })
+                    .fold(0, usize::saturating_add),
+            );
             view = waited(&self.vortex_wait, view.keep_many(&keeps)).await?;
         }
         if let Some(limit) = self.window {
@@ -310,6 +357,14 @@ impl FirstPoll {
             ensure_order(&parts, order)?;
         }
         Ok(parts.into())
+    }
+}
+
+/// Whether `keep` is a range that holds every code in `bounds` (the known bounds of its column).
+fn covers_bounds(keep: &Keep, bounds: Option<(TermCode, TermCode)>) -> bool {
+    match (keep, bounds) {
+        (Keep::Range(lo, hi), Some((min, max))) => lo <= &min && &max < hi,
+        _ => false,
     }
 }
 
@@ -390,6 +445,13 @@ impl DisplayAs for VortexQuadScanExec {
                 if !self.dynamic_filters.is_empty() {
                     write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?;
                 }
+                if t == DisplayFormatType::Verbose {
+                    write!(
+                        f,
+                        ", generation={}, dictionary_id={}",
+                        self.view_statistics.generation, self.dictionary_id
+                    )?;
+                }
                 Ok(())
             }
             DisplayFormatType::TreeRender => {
@@ -404,6 +466,8 @@ impl DisplayAs for VortexQuadScanExec {
                 if !self.dynamic_filters.is_empty() {
                     writeln!(f, "dynamic_filters={}", self.dynamic_filters.len())?;
                 }
+                writeln!(f, "generation={}", self.view_statistics.generation)?;
+                writeln!(f, "dictionary_id={}", self.dictionary_id)?;
                 Ok(())
             }
         }
@@ -438,7 +502,12 @@ impl ExecutionPlan for VortexQuadScanExec {
     }
 
     fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(self.unpolled()))
+        // The hash joins above clear their dynamic filters when they reset, and push new ones
+        // when the plan is optimised again: the previous run's keeps do not apply.
+        Ok(Arc::new(Self {
+            dynamic_filters: Vec::new(),
+            ..self.unpolled()
+        }))
     }
 
     fn repartitioned(
@@ -446,8 +515,11 @@ impl ExecutionPlan for VortexQuadScanExec {
         target_partitions: usize,
         _config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-        let partitions =
-            partition_count(target_partitions, self.view_statistics.rows.upper_bound);
+        let partitions = partition_count(
+            target_partitions,
+            self.view_statistics.rows.upper_bound,
+            self.options.min_rows_per_partition,
+        );
         Ok((partitions != self.partitions).then(|| {
             Arc::new(self.with_partitions(partitions)) as Arc<dyn ExecutionPlan>
         }))
@@ -716,7 +788,7 @@ mod tests {
         ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
     };
     use std::sync::Arc;
-    use vortex_rdf_core::{IndexType, SortOrder};
+    use vortex_rdf_core::{IndexType, QuadColumn, SortOrder};
 
     const A: &str = "<http://ex/a>";
     const B: &str = "<http://ex/b>";
@@ -1084,6 +1156,127 @@ mod tests {
             rows.sort();
             assert_eq!(rows, expected, "{n} partitions");
         }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_caps_the_statistics() {
+        let fixture = generated().await;
+        let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
+        let limited = plan.with_fetch(Some(10)).expect("the scan takes a fetch");
+        assert_eq!(num_rows(&limited), Precision::Inexact(10));
+        let bytes = StatisticsContext::new()
+            .compute(limited.as_ref(), &StatisticsArgs::new())
+            .expect("statistics")
+            .total_byte_size;
+        assert_eq!(bytes, Precision::Inexact(10 * 3 * size_of::<i64>()));
+        assert_eq!(
+            partition_num_rows(&limited, Some(0)),
+            Precision::Inexact(10)
+        );
+        // Above the row count, the fetch caps nothing.
+        let wide = plan
+            .with_fetch(Some(1_000_000))
+            .expect("the scan takes a fetch");
+        assert_eq!(num_rows(&wide), num_rows(&plan));
+    }
+
+    /// `column >= lo AND column <= hi`.
+    fn between(
+        column: &Arc<dyn PhysicalExpr>,
+        lo: i64,
+        hi: i64,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(Arc::clone(column), Operator::GtEq, lit(lo))),
+            Operator::And,
+            Arc::new(BinaryExpr::new(Arc::clone(column), Operator::LtEq, lit(hi))),
+        ))
+    }
+
+    #[tokio::test]
+    async fn range_keeps_are_measured_and_covering_ones_skipped() {
+        let fixture = generated().await;
+        let plan = fixture
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let unfiltered = fixture.rows(Arc::clone(&plan)).await;
+        // vortex-rdf knows a column's bounds only for pushed-down equalities, so set a (true)
+        // bound for the subjects: every code.
+        let mut bounded = scan_of(&plan).clone();
+        bounded.view_statistics.code_bounds[QuadColumn::S as usize] =
+            Some((0, i64::MAX as u64));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(bounded);
+
+        // A range inside the subjects' codes prunes: it is applied and its width recorded.
+        let (lo, hi) = (
+            fixture.code("<http://ex/s3>").await as i64,
+            fixture.code("<http://ex/s6>").await as i64,
+        );
+        let narrowed = pushed(
+            &plan,
+            vec![dynamic(
+                vec![Arc::clone(&subject)],
+                between(&subject, lo, hi),
+            )],
+        );
+        let narrowed_rows = fixture.rows(Arc::clone(&narrowed)).await;
+        assert!(narrowed_rows.len() < unfiltered.len());
+        assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
+        assert_eq!(metric(&narrowed, "keeps_skipped"), Some(0));
+        assert_eq!(
+            metric(&narrowed, "keep_range_codes"),
+            Some((hi - lo + 1) as usize)
+        );
+
+        // A range holding every code of the column prunes nothing: it is skipped.
+        let covering = pushed(
+            &plan,
+            vec![dynamic(
+                vec![Arc::clone(&subject)],
+                between(&subject, 0, i64::MAX),
+            )],
+        );
+        assert_eq!(fixture.rows(Arc::clone(&covering)).await, unfiltered);
+        assert_eq!(metric(&covering, "keeps_applied"), Some(0));
+        assert_eq!(metric(&covering, "keeps_skipped"), Some(1));
+        assert_eq!(metric(&covering, "keep_range_codes"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn reset_state_drops_the_dynamic_filters() {
+        let fixture = generated().await;
+        let plan = fixture
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let code = fixture.code("<http://ex/s3>").await as i64;
+        let narrowed = pushed(
+            &plan,
+            vec![dynamic(
+                vec![Arc::clone(&subject)],
+                between(&subject, code, code),
+            )],
+        );
+        assert_eq!(fixture.row_count(Arc::clone(&narrowed)).await, 1);
+        let reset = narrowed.reset_state().expect("the state resets");
+        assert!(scan_of(&reset).dynamic_filters.is_empty());
+        assert_eq!(fixture.row_count(reset).await, 3_334);
+    }
+
+    #[tokio::test]
+    async fn verbose_explain_shows_the_generation_and_the_dictionary() {
+        let fixture = generated().await;
+        let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
+        let verbose = displayable(plan.as_ref()).indent(true).to_string();
+        let id = fixture.dictionary.dictionary_id();
+        assert!(verbose.contains("generation="), "{verbose}");
+        assert!(
+            verbose.contains(&format!("dictionary_id={id}")),
+            "{verbose}"
+        );
+        let concise = displayable(plan.as_ref()).one_line().to_string();
+        assert!(!concise.contains("dictionary_id"), "{concise}");
     }
 
     #[tokio::test]

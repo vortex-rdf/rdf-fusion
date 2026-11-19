@@ -57,6 +57,11 @@ pub async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.storage.vortex_in_memory
+        && !matches!(args.storage.storage_type, cli::QuadStorageType::Vortex)
+    {
+        bail!("--vortex-in-memory only applies to the vortex storage type");
+    }
 
     match &args.command {
         Command::Serve {
@@ -208,11 +213,14 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
             } else {
                 VortexOpenMode::Mapped
             };
-            Arc::new(
-                VortexQuadStorage::open(path, mode)
-                    .await
-                    .context("Failed to open the vortex store")?,
-            )
+            let storage = VortexQuadStorage::open(path, mode)
+                .await
+                .context("Failed to open the vortex store")?;
+            let storage = match vortex_min_rows_per_partition()? {
+                Some(rows) => storage.with_min_rows_per_partition(rows),
+                None => storage,
+            };
+            Arc::new(storage)
         }
     };
 
@@ -510,6 +518,28 @@ fn register_s3_store(
     }
 
     Ok(())
+}
+
+/// The environment variable that sets the fewest rows of a vortex scan partition.
+const VORTEX_MIN_ROWS_PER_PARTITION: &str = "RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION";
+
+/// The positive integer in [`VORTEX_MIN_ROWS_PER_PARTITION`], if the variable is set.
+fn vortex_min_rows_per_partition() -> anyhow::Result<Option<NonZeroUsize>> {
+    match env::var(VORTEX_MIN_ROWS_PER_PARTITION) {
+        Ok(value) => value
+            .trim()
+            .parse::<NonZeroUsize>()
+            .map(Some)
+            .with_context(|| {
+                format!(
+                    "{VORTEX_MIN_ROWS_PER_PARTITION} must be a positive integer, got '{value}'"
+                )
+            }),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => {
+            Err(error).context(format!("Cannot read {VORTEX_MIN_ROWS_PER_PARTITION}"))
+        }
+    }
 }
 
 #[cfg(test)]

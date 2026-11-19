@@ -15,6 +15,7 @@ use futures::stream;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use rdf_fusion_common::{Quad, RdfInput};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use vortex_rdf_core::{IndexType, LayoutStrategy, RawQuad, VortexRdfStore};
@@ -202,6 +203,12 @@ pub async fn vortex_store_from_quads(
     tokio::fs::write(file.path(), bytes).await?;
     let storage = VortexQuadStorage::open(file.path(), mode).await?;
     drop(file);
+    // With several partitions, even the small test stores split, so the partitioned plans run.
+    let storage = if target_partitions > 1 {
+        storage.with_min_rows_per_partition(NonZeroUsize::MIN)
+    } else {
+        storage
+    };
 
     let builder = RdfFusionContextBuilder::new(Arc::new(storage));
     let builder = if target_partitions == 1 {

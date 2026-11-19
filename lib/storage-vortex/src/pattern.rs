@@ -160,6 +160,9 @@ pub(crate) async fn resolve_pattern(
         },
         ActiveGraph::AnyNamedGraph => {
             if let Some(default) = dictionary.default_graph_code() {
+                // The default graph's spelling is the empty string, which sorts before every
+                // other term, so its code is the smallest: all named graphs lie above it.
+                debug_assert_eq!(default, 0, "the default graph has the first code");
                 graph_keep = Some(Keep::range(default + 1..TermCode::MAX));
             }
         }

@@ -24,6 +24,8 @@ pub enum VortexStorageError {
     UnknownCode(u64),
     #[error("cannot parse the term spelling {spelling:?}: {message}")]
     InvalidSpelling { spelling: String, message: String },
+    #[error("vortex-rdf broke its decode contract: {0}")]
+    Corrupt(&'static str),
     #[error(transparent)]
     Vortex(#[from] vortex_rdf_core::VortexRdfError),
 }

@@ -4,16 +4,21 @@ use crate::pattern::OutputColumn;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::{ScalarValue, Statistics};
+use std::num::NonZeroUsize;
 use vortex_rdf_core::{TermCode, ViewStatistics};
 
 /// The fewest rows worth a partition of their own.
 pub(crate) const MIN_ROWS_PER_PARTITION: usize = 65_536;
 
-/// The partitions of a scan of at most `rows` rows: one per `MIN_ROWS_PER_PARTITION` rows, at
+/// The partitions of a scan of at most `rows` rows: one per `min_rows_per_partition` rows, at
 /// most `target_partitions` and at least one.
-pub(crate) fn partition_count(target_partitions: usize, rows: usize) -> usize {
+pub(crate) fn partition_count(
+    target_partitions: usize,
+    rows: usize,
+    min_rows_per_partition: NonZeroUsize,
+) -> usize {
     target_partitions
-        .min(rows.div_ceil(MIN_ROWS_PER_PARTITION))
+        .min(rows.div_ceil(min_rows_per_partition.get()))
         .max(1)
 }
 
@@ -30,6 +35,27 @@ pub(crate) fn partition_share(statistics: &Statistics, partitions: usize) -> Sta
     let mut statistics = statistics.clone();
     statistics.num_rows = share(statistics.num_rows);
     statistics.total_byte_size = share(statistics.total_byte_size);
+    statistics
+}
+
+/// The statistics of a scan that stops after `fetch` rows of `row_bytes` bytes each: the row
+/// count and byte size capped, still inexact. `Exact(0)` stays `Exact(0)`.
+pub(crate) fn limit_statistics(
+    statistics: &Statistics,
+    fetch: usize,
+    row_bytes: usize,
+) -> Statistics {
+    let cap = |value: Precision<usize>, limit: usize| match value {
+        Precision::Exact(0) => Precision::Exact(0),
+        Precision::Exact(value) | Precision::Inexact(value) => {
+            Precision::Inexact(value.min(limit))
+        }
+        Precision::Absent => Precision::Absent,
+    };
+    let mut statistics = statistics.clone();
+    statistics.num_rows = cap(statistics.num_rows, fetch);
+    statistics.total_byte_size =
+        cap(statistics.total_byte_size, fetch.saturating_mul(row_bytes));
     statistics
 }
 

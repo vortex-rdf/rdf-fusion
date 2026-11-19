@@ -373,6 +373,13 @@ mod tests {
     }
 
     fn case(branches: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+        case_else(branches, lit(false))
+    }
+
+    fn case_else(
+        branches: Vec<Arc<dyn PhysicalExpr>>,
+        otherwise: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
         let when_then = branches
             .into_iter()
             .enumerate()
@@ -382,7 +389,7 @@ mod tests {
             CaseExpr::try_new(
                 Some(bin(c("subject"), Operator::Modulo, int(2))),
                 when_then,
-                Some(lit(false)),
+                Some(otherwise),
             )
             .unwrap(),
         )
@@ -417,6 +424,32 @@ mod tests {
 
         let ranges = case(vec![within("subject", 1, 2), within("subject", 5, 6)]);
         assert_eq!(keeps(ranges), vec![(QuadColumn::S, Keep::Range(1, 7))]);
+    }
+
+    #[test]
+    fn an_else_true_leaves_the_case_unconstrained() {
+        // DataFusion emits `ELSE true` for canceled partitions: any row may match.
+        let expr = case_else(
+            vec![is_in("subject", [1, 2]), is_in("subject", [5])],
+            lit(true),
+        );
+        assert_eq!(keeps(expr), vec![]);
+    }
+
+    #[test]
+    fn a_non_false_else_is_unioned_like_a_branch() {
+        // Range partitioning ends in `ELSE F_last`.
+        let sets = case_else(
+            vec![is_in("subject", [1, 2]), is_in("subject", [5])],
+            is_in("subject", [9]),
+        );
+        assert_eq!(keeps(sets), vec![(QuadColumn::S, Keep::set([1, 2, 5, 9]))]);
+
+        let ranges = case_else(
+            vec![within("subject", 1, 2), within("subject", 5, 6)],
+            within("subject", 8, 9),
+        );
+        assert_eq!(keeps(ranges), vec![(QuadColumn::S, Keep::Range(1, 10))]);
     }
 
     #[test]

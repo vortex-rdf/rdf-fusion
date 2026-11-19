@@ -135,3 +135,48 @@ fn test_cli_vortex_rejects_other_encodings() {
     .failure();
     assert!(stderr_of(&assert).contains("object-id"));
 }
+
+#[test]
+fn test_cli_vortex_min_rows_per_partition_from_the_environment() {
+    let (_temp_dir, location) = vortex_store();
+    let mut cmd = Command::cargo_bin("rdf-fusion").unwrap();
+    cmd.env("RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION", "1");
+    cmd.args(["--storage-type", "vortex", "--location", &location]);
+    cmd.args(["query", SPIDERMAN_QUERY]);
+    let assert = cmd.assert().success();
+    assert!(stdout_of(&assert).contains("Spiderman"));
+}
+
+#[test]
+fn test_cli_vortex_rejects_a_bad_min_rows_per_partition() {
+    let (_temp_dir, location) = vortex_store();
+    for value in ["0", "many", "-3"] {
+        let mut cmd = Command::cargo_bin("rdf-fusion").unwrap();
+        cmd.env("RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION", value);
+        cmd.args(["--storage-type", "vortex", "--location", &location]);
+        cmd.args(["query", SPIDERMAN_QUERY]);
+        let assert = cmd.assert().failure();
+        assert!(
+            stderr_of(&assert).contains("RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_vortex_in_memory_needs_the_vortex_storage() {
+    let assert = Command::cargo_bin("rdf-fusion")
+        .unwrap()
+        .args([
+            "--storage-type",
+            "parquet",
+            "--location",
+            "memory://",
+            "--vortex-in-memory",
+            "query",
+            SCAN_QUERY,
+        ])
+        .assert()
+        .failure();
+    assert!(stderr_of(&assert).contains("--vortex-in-memory"));
+}

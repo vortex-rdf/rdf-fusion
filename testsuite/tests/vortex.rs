@@ -28,7 +28,7 @@ ex:a { ex:a ex:p ex:b }
 ex:g2 { ex:c ex:p ex:d }
 "#;
 
-const QUERIES: [&str; 14] = [
+const QUERIES: [&str; 17] = [
     "ASK { ?s ?p ?o }",
     "ASK { <http://ex/nope> ?p ?o }",
     "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
@@ -43,6 +43,16 @@ const QUERIES: [&str; 14] = [
     "SELECT ?o WHERE { ?s <http://ex/p> ?o } ORDER BY ?o",
     "SELECT ?s ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 }",
     "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }",
+    // These run on scans split into several partitions (see `stores`).
+    "SELECT ?s ?o ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 }",
+    "SELECT DISTINCT ?p WHERE { ?s ?p ?o }",
+    "SELECT ?s ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 } ORDER BY ?s ?o2",
+];
+
+/// A `LIMIT` without `ORDER BY` may pick other rows: only the row counts must agree.
+const LIMIT_QUERIES: [&str; 2] = [
+    "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 3 } }",
+    "SELECT ?s ?o WHERE { ?s <http://ex/p> ?o } LIMIT 4",
 ];
 
 /// Builds a vortex store and a memory store over the same quads.
@@ -128,6 +138,23 @@ async fn vortex_answers_match_memory() {
                 expected.sort();
             }
             assert_eq!(actual, expected, "{q} ({partitions} partitions)");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vortex_limits_match_memory_row_counts() {
+    for partitions in [1, 4] {
+        let (vortex, memory) = stores(DATA_TRIG, partitions).await;
+        for q in LIMIT_QUERIES {
+            let (actual, expected) =
+                (answers(&vortex, q).await, answers(&memory, q).await);
+            assert!(!expected.is_empty(), "{q}");
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{q} ({partitions} partitions)"
+            );
         }
     }
 }

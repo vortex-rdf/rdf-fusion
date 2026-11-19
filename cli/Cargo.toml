@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "database"]
 repository.workspace = true
 description = "RDF Fusion CLI tool and SPARQL HTTP server"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 
 [[bin]]
 name = "rdf-fusion"

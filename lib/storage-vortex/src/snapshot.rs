@@ -4,6 +4,7 @@ use crate::VortexObjectIdDictionary;
 use crate::error::VortexStorageError;
 use crate::pattern::{Resolution, resolve_pattern};
 use crate::scan::{ScanOptions, VortexQuadScanExec};
+use crate::statistics::MIN_ROWS_PER_PARTITION;
 use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -20,6 +21,7 @@ use rdf_fusion_extensions::storage::QuadStorageSnapshot;
 use rdf_fusion_logical::quad_pattern::compute_quad_pattern_schema;
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Formatter};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use vortex_rdf_core::{QuadColumn, VortexRdfStore};
@@ -32,6 +34,8 @@ pub struct VortexQuadStorageSnapshot {
     encoding: QuadStorageEncoding,
     /// The sorted codes of the named graphs, computed on first use.
     named_graphs: Arc<OnceCell<ArrayRef>>,
+    /// The fewest rows worth a scan partition of their own.
+    min_rows_per_partition: NonZeroUsize,
 }
 
 impl Debug for VortexQuadStorageSnapshot {
@@ -53,7 +57,15 @@ impl VortexQuadStorageSnapshot {
             dictionary,
             encoding,
             named_graphs: Arc::new(OnceCell::new()),
+            min_rows_per_partition: NonZeroUsize::new(MIN_ROWS_PER_PARTITION)
+                .unwrap_or(NonZeroUsize::MIN),
         }
+    }
+
+    /// The snapshot with scans split into partitions of at least `rows` rows.
+    pub(crate) fn with_min_rows_per_partition(mut self, rows: NonZeroUsize) -> Self {
+        self.min_rows_per_partition = rows;
+        self
     }
 
     pub(crate) fn store(&self) -> &VortexRdfStore {
@@ -130,9 +142,11 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
             resolved,
             schema,
             self.dictionary.default_graph_code(),
+            self.dictionary.dictionary_id(),
             ScanOptions {
                 batch_size: session_state.config().batch_size(),
                 target_partitions: session_state.config().target_partitions(),
+                min_rows_per_partition: self.min_rows_per_partition,
             },
         )?;
         Ok(Arc::new(scan))
@@ -246,7 +260,13 @@ mod tests {
 
     #[tokio::test]
     async fn unmatchable_patterns_plan_exact_zero() {
-        let fixture = Fixture::new(FixtureStore::Resident).await;
+        for kind in FIXTURE_STORES {
+            let fixture = Fixture::new(kind).await;
+            check_unmatchable(&fixture).await;
+        }
+    }
+
+    async fn check_unmatchable(fixture: &Fixture) {
         let nope = GraphName::NamedNode(NamedNode::new_unchecked("http://ex/nope"));
         let patterns = [
             pattern(ActiveGraph::DefaultGraph, None, "\"x\"", "?p", "?o"),

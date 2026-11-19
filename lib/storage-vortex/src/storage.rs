@@ -12,6 +12,7 @@ use rdf_fusion_extensions::storage::{
     QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
 };
 use std::fmt::{Debug, Formatter};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use vortex_rdf_core::{LayoutStrategy, VortexRdfStore};
@@ -77,6 +78,19 @@ impl VortexQuadStorage {
                 store, dictionary, encoding,
             )),
         })
+    }
+
+    /// Splits a scan into partitions of at least `rows` rows each (at most one per target
+    /// partition). The default is 65,536 rows.
+    #[must_use]
+    pub fn with_min_rows_per_partition(mut self, rows: NonZeroUsize) -> Self {
+        self.snapshot = Arc::new(
+            self.snapshot
+                .as_ref()
+                .clone()
+                .with_min_rows_per_partition(rows),
+        );
+        self
     }
 
     /// The underlying store.
@@ -244,6 +258,39 @@ mod tests {
         let first = storage.snapshot().await.expect("snapshot");
         let second = storage.snapshot().await.expect("snapshot");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn scans_split_by_the_rows_per_partition() {
+        use datafusion::prelude::SessionConfig;
+        let fixture = fixture().await;
+        let state = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(4),
+        )
+        .state();
+        let all = quad_pattern(
+            ActiveGraph::AllGraphs,
+            None,
+            "?s",
+            "?p",
+            "?o",
+            BlankNodeMatchingMode::Variable,
+        );
+        let storage = VortexQuadStorage::from_store(fixture.store.clone())
+            .await
+            .expect("storage opens");
+        let partitions = async |storage: &VortexQuadStorage| {
+            let snapshot = storage.snapshot().await.expect("snapshot");
+            let plan = snapshot
+                .scan_quad_pattern(&all, None, &state)
+                .await
+                .expect("scan plans");
+            plan.properties().output_partitioning().partition_count()
+        };
+        // Six rows are far below the default of 65,536 rows per partition.
+        assert_eq!(partitions(&storage).await, 1);
+        let split = storage.with_min_rows_per_partition(NonZeroUsize::MIN);
+        assert_eq!(partitions(&split).await, 4);
     }
 
     #[tokio::test]
