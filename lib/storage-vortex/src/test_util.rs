@@ -3,7 +3,10 @@
 use crate::VortexObjectIdDictionary;
 use futures::stream;
 use oxrdfio::{RdfFormat, RdfParser};
-use rdf_fusion_common::Term;
+use rdf_fusion_common::{
+    ActiveGraph, BlankNodeMatchingMode, NamedNode, NamedNodePattern, QuadPattern, Term,
+    TermPattern, TriplePattern, Variable,
+};
 use std::str::FromStr;
 use std::sync::Arc;
 use vortex_rdf_core::{
@@ -93,4 +96,42 @@ impl Fixture {
             .expect("encode works")
             .unwrap_or_else(|| panic!("{spelling} is not in the fixture"))
     }
+}
+
+/// "?x" becomes a variable; anything else goes through `Term::from_str` (the predicate must be
+/// a variable or an IRI).
+pub(crate) fn quad_pattern(
+    active_graph: ActiveGraph,
+    graph_variable: Option<&str>,
+    s: &str,
+    p: &str,
+    o: &str,
+    mode: BlankNodeMatchingMode,
+) -> QuadPattern {
+    fn term(spelling: &str) -> TermPattern {
+        match spelling.strip_prefix('?') {
+            Some(name) => TermPattern::Variable(Variable::new_unchecked(name)),
+            None => match Term::from_str(spelling).expect("valid term spelling") {
+                Term::NamedNode(node) => TermPattern::NamedNode(node),
+                Term::BlankNode(node) => TermPattern::BlankNode(node),
+                Term::Literal(literal) => TermPattern::Literal(literal),
+            },
+        }
+    }
+    let predicate = match p.strip_prefix('?') {
+        Some(name) => NamedNodePattern::Variable(Variable::new_unchecked(name)),
+        None => NamedNodePattern::NamedNode(
+            NamedNode::from_str(p).expect("predicate is an IRI"),
+        ),
+    };
+    QuadPattern::new(
+        active_graph,
+        graph_variable.map(Variable::new_unchecked),
+        TriplePattern {
+            subject: term(s),
+            predicate,
+            object: term(o),
+        },
+        mode,
+    )
 }

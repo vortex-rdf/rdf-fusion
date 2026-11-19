@@ -3,6 +3,7 @@
 mod convert;
 mod dictionary;
 mod error;
+mod pattern;
 #[cfg(test)]
 mod test_util;
 

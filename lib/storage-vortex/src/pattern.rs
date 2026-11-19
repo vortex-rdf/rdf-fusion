@@ -1,0 +1,444 @@
+//! Resolving a quad pattern into the arguments of vortex-rdf's `match_pattern`.
+
+use crate::{VortexObjectIdDictionary, VortexStorageError};
+use rdf_fusion_common::{
+    ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, NamedNodePattern,
+    NamedOrBlankNode, QuadComponent, QuadPattern, Term, TermPattern, Variable,
+};
+use std::collections::HashMap;
+use vortex_rdf_core::{Keep, QuadColumn, TermCode};
+
+/// An output column of a scan and the variable name it is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OutputColumn {
+    pub column: QuadColumn,
+    pub name: String,
+}
+
+/// The arguments of `match_pattern` for a pattern, with the output columns and the checks
+/// the match cannot express.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ResolvedPattern {
+    pub subject: Option<NamedOrBlankNode>,
+    pub predicate: Option<NamedNode>,
+    pub object: Option<Term>,
+    pub graph: Option<GraphName>,
+    pub graph_keep: Option<Keep>,
+    pub outputs: Vec<OutputColumn>,
+    pub equalities: Vec<(QuadColumn, QuadColumn)>,
+}
+
+impl ResolvedPattern {
+    /// Output columns first, then equality columns not yet listed; `[QuadColumn::S]` when both
+    /// are empty.
+    #[allow(dead_code)] // used by the scan task
+    pub fn read_columns(&self) -> Vec<QuadColumn> {
+        let mut columns: Vec<QuadColumn> = Vec::new();
+        let candidates = self.outputs.iter().map(|o| o.column).chain(
+            self.equalities
+                .iter()
+                .flat_map(|(left, right)| [*left, *right]),
+        );
+        for column in candidates {
+            if !columns.contains(&column) {
+                columns.push(column);
+            }
+        }
+        if columns.is_empty() {
+            columns.push(QuadColumn::S);
+        }
+        columns
+    }
+
+    /// Whether the match slot of `column` holds a constant.
+    #[allow(dead_code)] // used by the scan task
+    pub fn is_bound(&self, column: QuadColumn) -> bool {
+        match column {
+            QuadColumn::S => self.subject.is_some(),
+            QuadColumn::P => self.predicate.is_some(),
+            QuadColumn::O => self.object.is_some(),
+            QuadColumn::G => self.graph.is_some(),
+        }
+    }
+}
+
+/// The outcome of resolving a pattern.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::large_enum_variant)] // short-lived; the interface fixes the variant's shape
+pub(crate) enum Resolution {
+    /// The pattern cannot match any quad.
+    Empty,
+    Resolved(ResolvedPattern),
+}
+
+fn column_of(component: QuadComponent) -> QuadColumn {
+    match component {
+        QuadComponent::GraphName => QuadColumn::G,
+        QuadComponent::Subject => QuadColumn::S,
+        QuadComponent::Predicate => QuadColumn::P,
+        QuadComponent::Object => QuadColumn::O,
+    }
+}
+
+/// The constant term of `pattern`, or `None` if it matches any term.
+fn constant(pattern: &TermPattern, mode: BlankNodeMatchingMode) -> Option<Term> {
+    match pattern {
+        TermPattern::NamedNode(node) => Some(node.clone().into()),
+        TermPattern::Literal(literal) => Some(literal.clone().into()),
+        TermPattern::BlankNode(node) if mode == BlankNodeMatchingMode::Filter => {
+            Some(node.clone().into())
+        }
+        TermPattern::BlankNode(_) | TermPattern::Variable(_) => None,
+    }
+}
+
+/// The name each position binds, in the order graph, subject, predicate, object.
+fn bound_names(pattern: &QuadPattern) -> [Option<String>; 4] {
+    let mode = pattern.blank_node_mode;
+    let name = |p: &TermPattern| match p {
+        TermPattern::Variable(variable) => Some(variable.as_str().to_owned()),
+        TermPattern::BlankNode(node) if mode == BlankNodeMatchingMode::Variable => {
+            Some(node.as_str().to_owned())
+        }
+        _ => None,
+    };
+    let variable = |v: &Variable| Some(v.as_str().to_owned());
+    [
+        pattern.graph_variable.as_ref().and_then(variable),
+        name(&pattern.triple_pattern.subject),
+        match &pattern.triple_pattern.predicate {
+            NamedNodePattern::Variable(v) => variable(v),
+            NamedNodePattern::NamedNode(_) => None,
+        },
+        name(&pattern.triple_pattern.object),
+    ]
+}
+
+/// Resolves `pattern` for a store behind `dictionary`.
+///
+/// `projection` indexes the outputs of `QuadPattern::compute_projected_components`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn resolve_pattern(
+    pattern: &QuadPattern,
+    projection: Option<&[usize]>,
+    dictionary: &VortexObjectIdDictionary,
+) -> Result<Resolution, VortexStorageError> {
+    let mode = pattern.blank_node_mode;
+    let subject = match constant(&pattern.triple_pattern.subject, mode) {
+        None => None,
+        Some(Term::NamedNode(node)) => Some(node.into()),
+        Some(Term::BlankNode(node)) => Some(node.into()),
+        Some(Term::Literal(_)) => return Ok(Resolution::Empty),
+    };
+    let predicate = match &pattern.triple_pattern.predicate {
+        NamedNodePattern::NamedNode(node) => Some(node.clone()),
+        NamedNodePattern::Variable(_) => None,
+    };
+    let object = constant(&pattern.triple_pattern.object, mode);
+
+    let mut graph = None;
+    let mut graph_keep = None;
+    match &pattern.active_graph {
+        ActiveGraph::DefaultGraph => graph = Some(GraphName::DefaultGraph),
+        ActiveGraph::Union(graphs) => match graphs.as_slice() {
+            [] => return Ok(Resolution::Empty),
+            [single] => {
+                if dictionary.encode_graph(single.as_ref()).await?.is_none() {
+                    return Ok(Resolution::Empty);
+                }
+                graph = Some(single.clone());
+            }
+            several => {
+                let mut codes: Vec<TermCode> = Vec::new();
+                for member in several {
+                    if let Some(code) = dictionary.encode_graph(member.as_ref()).await? {
+                        codes.push(code);
+                    }
+                }
+                if codes.is_empty() {
+                    return Ok(Resolution::Empty);
+                }
+                graph_keep = Some(Keep::set(codes));
+            }
+        },
+        ActiveGraph::AnyNamedGraph => {
+            if let Some(default) = dictionary.default_graph_code() {
+                graph_keep = Some(Keep::range(default + 1..TermCode::MAX));
+            }
+        }
+        ActiveGraph::AllGraphs => {}
+    }
+
+    let mut outputs: Vec<OutputColumn> = pattern
+        .compute_projected_components()
+        .into_iter()
+        .map(|(component, name)| OutputColumn {
+            column: column_of(component),
+            name,
+        })
+        .collect();
+    if let Some(projection) = projection {
+        outputs = projection.iter().map(|&i| outputs[i].clone()).collect();
+    }
+
+    let columns = [QuadColumn::G, QuadColumn::S, QuadColumn::P, QuadColumn::O];
+    let mut first: HashMap<String, QuadColumn> = HashMap::new();
+    let mut equalities = Vec::new();
+    for (column, name) in columns.into_iter().zip(bound_names(pattern)) {
+        let Some(name) = name else { continue };
+        match first.get(&name) {
+            Some(&earlier) => equalities.push((earlier, column)),
+            None => {
+                first.insert(name, column);
+            }
+        }
+    }
+
+    Ok(Resolution::Resolved(ResolvedPattern {
+        subject,
+        predicate,
+        object,
+        graph,
+        graph_keep,
+        outputs,
+        equalities,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{Fixture, FixtureStore, quad_pattern};
+    use std::str::FromStr;
+
+    async fn resolve(
+        fixture: &Fixture,
+        active_graph: ActiveGraph,
+        graph_variable: Option<&str>,
+        spo: [&str; 3],
+        mode: BlankNodeMatchingMode,
+        projection: Option<&[usize]>,
+    ) -> Resolution {
+        let pattern =
+            quad_pattern(active_graph, graph_variable, spo[0], spo[1], spo[2], mode);
+        resolve_pattern(&pattern, projection, &fixture.dictionary)
+            .await
+            .expect("resolves")
+    }
+
+    fn resolved(resolution: Resolution) -> ResolvedPattern {
+        match resolution {
+            Resolution::Resolved(pattern) => pattern,
+            Resolution::Empty => panic!("expected a resolved pattern"),
+        }
+    }
+
+    fn out(column: QuadColumn, name: &str) -> OutputColumn {
+        OutputColumn {
+            column,
+            name: name.to_owned(),
+        }
+    }
+
+    fn graph(iri: &str) -> GraphName {
+        GraphName::NamedNode(NamedNode::new_unchecked(iri))
+    }
+
+    #[tokio::test]
+    async fn constants_fill_the_match_slots() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                ["<http://ex/a>", "<http://ex/p>", "?o"],
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            r.subject,
+            Some(NamedOrBlankNode::from(NamedNode::new_unchecked(
+                "http://ex/a"
+            )))
+        );
+        assert_eq!(r.predicate, Some(NamedNode::new_unchecked("http://ex/p")));
+        assert_eq!(r.object, None);
+        assert_eq!(r.graph, Some(GraphName::DefaultGraph));
+        assert_eq!(r.outputs, vec![out(QuadColumn::O, "o")]);
+        assert!(r.equalities.is_empty());
+        assert_eq!(r.graph_keep, None);
+    }
+
+    #[tokio::test]
+    async fn literal_subjects_cannot_match() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let resolution = resolve(
+            &fixture,
+            ActiveGraph::DefaultGraph,
+            None,
+            ["\"x\"", "?p", "?o"],
+            BlankNodeMatchingMode::Variable,
+            None,
+        )
+        .await;
+        assert!(matches!(resolution, Resolution::Empty));
+    }
+
+    #[tokio::test]
+    async fn blank_nodes_are_constants_only_in_filter_mode() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let spo = ["_:b1", "<http://ex/p>", "?o"];
+        let filter = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                spo,
+                BlankNodeMatchingMode::Filter,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            filter.subject,
+            Some(NamedOrBlankNode::from(
+                rdf_fusion_common::BlankNode::from_str("_:b1").unwrap()
+            ))
+        );
+        assert_eq!(filter.outputs, vec![out(QuadColumn::O, "o")]);
+
+        let variable = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                spo,
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(variable.subject, None);
+        assert_eq!(
+            variable.outputs,
+            vec![out(QuadColumn::S, "b1"), out(QuadColumn::O, "o")]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_variables_become_equalities() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                ["?x", "<http://ex/q>", "?x"],
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.outputs, vec![out(QuadColumn::S, "x")]);
+        assert_eq!(r.equalities, vec![(QuadColumn::S, QuadColumn::O)]);
+
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::AnyNamedGraph,
+                Some("g"),
+                ["?g", "?p", "?o"],
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.equalities, vec![(QuadColumn::G, QuadColumn::S)]);
+    }
+
+    #[tokio::test]
+    async fn active_graphs_use_the_slot_or_a_keep() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let spo = ["?s", "?p", "?o"];
+        let mode = BlankNodeMatchingMode::Variable;
+        let g1 = graph("http://ex/g1");
+        let g2 = graph("http://ex/g2");
+
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::Union(vec![g1.clone()]),
+                None,
+                spo,
+                mode,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.graph, Some(g1.clone()));
+        assert_eq!(r.graph_keep, None);
+
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::Union(vec![g1, g2]),
+                None,
+                spo,
+                mode,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.graph, None);
+        let codes = [
+            fixture.code("<http://ex/g1>").await,
+            fixture.code("<http://ex/g2>").await,
+        ];
+        assert_eq!(r.graph_keep, Some(Keep::set(codes)));
+
+        for unknown in [
+            ActiveGraph::Union(vec![graph("http://ex/nope")]),
+            ActiveGraph::Union(vec![]),
+        ] {
+            let resolution = resolve(&fixture, unknown, None, spo, mode, None).await;
+            assert!(matches!(resolution, Resolution::Empty));
+        }
+
+        let r = resolved(
+            resolve(&fixture, ActiveGraph::AnyNamedGraph, None, spo, mode, None).await,
+        );
+        assert_eq!(r.graph_keep, Some(Keep::Range(1, TermCode::MAX)));
+
+        let r = resolved(
+            resolve(&fixture, ActiveGraph::AllGraphs, None, spo, mode, None).await,
+        );
+        assert_eq!(r.graph, None);
+        assert_eq!(r.graph_keep, None);
+    }
+
+    #[tokio::test]
+    async fn projection_narrows_and_orders_outputs() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                ["?s", "?p", "?o"],
+                BlankNodeMatchingMode::Variable,
+                Some(&[2, 0]),
+            )
+            .await,
+        );
+        assert_eq!(
+            r.outputs,
+            vec![out(QuadColumn::O, "o"), out(QuadColumn::S, "s")]
+        );
+    }
+}
