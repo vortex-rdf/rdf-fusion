@@ -5757,6 +5757,7 @@ dependencies = [
  "rdf-fusion-storage",
  "rdf-fusion-storage-deltalake",
  "rdf-fusion-storage-parquet",
+ "rdf-fusion-storage-vortex",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -5807,8 +5808,10 @@ dependencies = [
  "console-subscriber",
  "datafusion",
  "deltalake",
+ "futures",
  "insta",
  "object_store",
+ "oxrdfio",
  "rdf-fusion",
  "rdf-fusion-extensions",
  "rdf-fusion-web",
@@ -5820,6 +5823,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "vortex-rdf-core",
 ]
 
 [[package]]

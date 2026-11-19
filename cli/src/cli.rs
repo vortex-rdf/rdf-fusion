@@ -41,8 +41,25 @@ pub struct StorageConfigArgs {
     /// Supported encodings:
     /// - *plain-term*: Use the plain term encoding.
     /// - *string*: Use the string encoding.
-    #[arg(long, default_value = "string")]
-    pub encoding: String,
+    /// - *object-id*: Use the object id encoding.
+    ///
+    /// The default depends on the storage type: `object-id` for `vortex` and `string` otherwise.
+    #[arg(long)]
+    pub encoding: Option<String>,
+    /// Loads the vortex store into memory instead of memory-mapping it.
+    #[arg(long)]
+    pub vortex_in_memory: bool,
+}
+
+impl StorageConfigArgs {
+    /// The configured encoding, or the default of the storage type.
+    pub fn encoding_or_default(&self) -> &str {
+        match (&self.encoding, &self.storage_type) {
+            (Some(encoding), _) => encoding,
+            (None, QuadStorageType::Vortex) => "object-id",
+            (None, _) => "string",
+        }
+    }
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]
@@ -53,6 +70,8 @@ pub enum QuadStorageType {
     DeltaQuads,
     /// Directly queries a set of Parquet files.
     Parquet,
+    /// Serves a read-only vortex-rdf store: a `.vortex` file with the Dictionary layout.
+    Vortex,
 }
 
 #[derive(Subcommand, Debug, Clone)]
