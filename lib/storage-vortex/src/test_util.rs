@@ -1,12 +1,22 @@
 //! The shared test fixture: a small Dictionary store, resident or file-mapped.
 
 use crate::VortexObjectIdDictionary;
+use crate::pattern::{Resolution, resolve_pattern};
+use crate::scan::{ScanOptions, VortexQuadScanExec};
+use datafusion::arrow::array::{AsArray, RecordBatch};
+use datafusion::arrow::datatypes::{Int64Type, SchemaRef};
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::{ExecutionPlan, collect_partitioned};
 use futures::stream;
 use oxrdfio::{RdfFormat, RdfParser};
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, NamedNode, NamedNodePattern, QuadPattern, Term,
     TermPattern, TriplePattern, Variable,
 };
+use rdf_fusion_encoding::QuadStorageEncoding;
+use rdf_fusion_encoding::object_id::{ObjectIdDictionary, ObjectIdEncoding};
+use rdf_fusion_logical::quad_pattern::compute_quad_pattern_schema;
 use std::str::FromStr;
 use std::sync::Arc;
 use vortex_rdf_core::{
@@ -32,7 +42,6 @@ pub(crate) const FIXTURE_STORES: [FixtureStore; 2] =
     [FixtureStore::Resident, FixtureStore::Mapped];
 
 pub(crate) struct Fixture {
-    #[allow(dead_code)] // read by the scan tests of later tasks
     pub store: VortexRdfStore,
     pub dictionary: Arc<VortexObjectIdDictionary>,
     _dir: Option<tempfile::TempDir>,
@@ -96,6 +105,105 @@ impl Fixture {
             .expect("encode works")
             .unwrap_or_else(|| panic!("{spelling} is not in the fixture"))
     }
+
+    /// Builds the plan for `pattern`, as the storage snapshot does: the pattern's schema in the
+    /// ObjectId encoding over `self.dictionary`, projected by `projection`; an `EmptyExec` when
+    /// the pattern cannot match, else a scan of `store.match_pattern(..)` in batches of 2 rows.
+    pub async fn scan(
+        &self,
+        pattern: &QuadPattern,
+        projection: Option<Vec<usize>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let encoding = QuadStorageEncoding::ObjectId(Arc::new(ObjectIdEncoding::new(
+            Arc::clone(&self.dictionary) as Arc<dyn ObjectIdDictionary>,
+        )));
+        let schema = compute_quad_pattern_schema(pattern, &encoding);
+        let schema: SchemaRef = match &projection {
+            None => Arc::clone(schema.inner()),
+            Some(projection) => Arc::new(
+                schema
+                    .as_arrow()
+                    .project(projection)
+                    .expect("valid projection"),
+            ),
+        };
+        let resolution =
+            resolve_pattern(pattern, projection.as_deref(), &self.dictionary)
+                .await
+                .expect("pattern resolves");
+        let resolved = match resolution {
+            Resolution::Empty => return Arc::new(EmptyExec::new(schema)),
+            Resolution::Resolved(resolved) => resolved,
+        };
+        let view = self
+            .store
+            .match_pattern(
+                resolved.subject.as_ref(),
+                resolved.predicate.as_ref(),
+                resolved.object.as_ref(),
+                resolved.graph.as_ref(),
+            )
+            .await
+            .expect("pattern matches");
+        Arc::new(
+            VortexQuadScanExec::try_new(
+                pattern.clone(),
+                view,
+                resolved,
+                schema,
+                self.dictionary.default_graph_code(),
+                ScanOptions { batch_size: 2 },
+            )
+            .expect("scan builds"),
+        )
+    }
+
+    /// Executes every partition of `plan` and spells its rows: each id decoded to its term's
+    /// N-Triples spelling, `None` for NULL. The rows are sorted.
+    pub async fn rows(&self, plan: Arc<dyn ExecutionPlan>) -> Vec<Vec<Option<String>>> {
+        let mut rows = Vec::new();
+        for batch in execute(plan).await {
+            let mut columns: Vec<Vec<Option<String>>> = Vec::new();
+            for column in batch.columns() {
+                let ids = column.as_primitive::<Int64Type>();
+                let codes: Vec<TermCode> =
+                    ids.iter().flatten().map(|id| id as TermCode).collect();
+                let mut terms = self
+                    .dictionary
+                    .decode_terms(&codes)
+                    .await
+                    .expect("ids decode")
+                    .into_iter();
+                columns.push(
+                    ids.iter()
+                        .map(|id| {
+                            id.map(|_| terms.next().expect("one term per id").to_string())
+                        })
+                        .collect(),
+                );
+            }
+            for row in 0..batch.num_rows() {
+                rows.push(columns.iter().map(|column| column[row].clone()).collect());
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Executes every partition of `plan` and counts its rows.
+    pub async fn row_count(&self, plan: Arc<dyn ExecutionPlan>) -> usize {
+        execute(plan).await.iter().map(RecordBatch::num_rows).sum()
+    }
+}
+
+/// The batches of every partition of `plan`.
+async fn execute(plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+    collect_partitioned(plan, Arc::new(TaskContext::default()))
+        .await
+        .expect("plan executes")
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// "?x" becomes a variable; anything else goes through `Term::from_str` (the predicate must be

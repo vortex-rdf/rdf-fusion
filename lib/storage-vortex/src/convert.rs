@@ -6,7 +6,6 @@ use vortex_buffer::Buffer;
 use vortex_rdf_core::TermCode;
 
 /// Reinterprets the `u64` codes as `Int64` ids without copying the values.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn codes_to_ids(codes: Buffer<TermCode>) -> Int64Array {
     // An empty vortex buffer has a dangling, under-aligned pointer that arrow rejects, so it
     // gets a fresh (aligned) empty buffer instead.
@@ -19,7 +18,6 @@ pub(crate) fn codes_to_ids(codes: Buffer<TermCode>) -> Int64Array {
 }
 
 /// Like [`codes_to_ids`], but the `default_graph` code (if any) becomes NULL.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn graph_codes_to_ids(
     codes: Buffer<TermCode>,
     default_graph: Option<TermCode>,
@@ -34,7 +32,6 @@ pub(crate) fn graph_codes_to_ids(
 }
 
 /// True exactly where every `(a, b)` pair of columns holds equal codes; `None` without pairs.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn equality_mask(
     columns: &[Buffer<TermCode>],
     pairs: &[(usize, usize)],

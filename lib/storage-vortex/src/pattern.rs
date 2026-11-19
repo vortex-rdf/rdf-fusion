@@ -10,7 +10,6 @@ use vortex_rdf_core::{Keep, QuadColumn, TermCode};
 
 /// An output column of a scan and the variable name it is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct OutputColumn {
     pub column: QuadColumn,
     pub name: String,
@@ -19,7 +18,6 @@ pub(crate) struct OutputColumn {
 /// The arguments of `match_pattern` for a pattern, with the output columns and the checks
 /// the match cannot express.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ResolvedPattern {
     pub subject: Option<NamedOrBlankNode>,
     pub predicate: Option<NamedNode>,
@@ -33,7 +31,6 @@ pub(crate) struct ResolvedPattern {
 impl ResolvedPattern {
     /// Output columns first, then equality columns not yet listed; `[QuadColumn::S]` when both
     /// are empty.
-    #[allow(dead_code)] // used by the scan task
     pub fn read_columns(&self) -> Vec<QuadColumn> {
         let mut columns: Vec<QuadColumn> = Vec::new();
         let candidates = self.outputs.iter().map(|o| o.column).chain(
@@ -53,7 +50,7 @@ impl ResolvedPattern {
     }
 
     /// Whether the match slot of `column` holds a constant.
-    #[allow(dead_code)] // used by the scan task
+    #[allow(dead_code)] // used once the scan declares its output order
     pub fn is_bound(&self, column: QuadColumn) -> bool {
         match column {
             QuadColumn::S => self.subject.is_some(),

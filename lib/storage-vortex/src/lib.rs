@@ -4,8 +4,11 @@ mod convert;
 mod dictionary;
 mod error;
 mod pattern;
+mod scan;
+mod statistics;
 #[cfg(test)]
 mod test_util;
 
 pub use dictionary::VortexObjectIdDictionary;
 pub use error::VortexStorageError;
+pub use scan::VortexQuadScanExec;
