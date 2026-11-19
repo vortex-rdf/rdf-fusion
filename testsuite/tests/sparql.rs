@@ -2,10 +2,13 @@
 
 use anyhow::Result;
 use rdf_fusion::encoding::QuadStorageEncodingName;
+use rdf_fusion::storage::vortex::VortexOpenMode;
 use rdf_fusion_testsuite::store_factories::{
     delta_quads_store_factory, memory_store_factory, parquet_store_factory,
+    vortex_store_factory,
 };
 use rdf_fusion_testsuite::w3c::W3CSparqlTestSuiteBuilder;
+use vortex_rdf_core::IndexType;
 
 #[tokio::test]
 async fn sparql10_w3c_query_syntax_testsuite() -> Result<()> {
@@ -443,6 +446,132 @@ async fn w3c_sparql11_tsv_evaluation() -> Result<()> {
         .run()
         .await
         .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_mapped() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::Mapped,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql10_query_evaluation_vortex_by_reference_in_memory() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByReference],
+        VortexOpenMode::InMemory,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_mapped_partitioned() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::Mapped,
+        4,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_mapped() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::Mapped,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql11_query_evaluation_vortex_by_reference_in_memory() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByReference],
+        VortexOpenMode::InMemory,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_mapped_partitioned() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::Mapped,
+        4,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
 
     Ok(())
 }

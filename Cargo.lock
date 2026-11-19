@@ -6117,6 +6117,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "vortex-rdf-core",
 ]
 
 [[package]]

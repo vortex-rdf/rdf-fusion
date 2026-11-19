@@ -1,0 +1,142 @@
+#![cfg(test)]
+
+use futures::StreamExt;
+use rdf_fusion::common::RdfFormat;
+use rdf_fusion::execution::RdfFusionContextBuilder;
+use rdf_fusion::execution::results::QueryResults;
+use rdf_fusion::storage::memory::MemoryQuadStorage;
+use rdf_fusion::storage::rdf_files::RdfFileScanOptions;
+use rdf_fusion::storage::vortex::VortexOpenMode;
+use rdf_fusion::store::Store;
+use rdf_fusion_testsuite::store_factories::vortex_store_from_quads;
+use std::sync::Arc;
+use vortex_rdf_core::IndexType;
+
+const DATA_TRIG: &str = r#"
+@prefix ex: <http://ex/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:a ex:p ex:b, "01"^^xsd:integer, "1"^^xsd:integer ; ex:n 3, 7 .
+ex:b ex:p ex:c, "x"@en, "x"^^xsd:string .
+ex:u ex:p "line1\nline2 \"q\" \\ é 中文 😀" .
+<http://ex/ä> ex:p ex:a .
+GRAPH ex:g1 { ex:c ex:p ex:a }
+"#;
+
+const NO_DEFAULT_TRIG: &str = r#"
+@prefix ex: <http://ex/> .
+ex:a { ex:a ex:p ex:b }
+ex:g2 { ex:c ex:p ex:d }
+"#;
+
+const QUERIES: [&str; 14] = [
+    "ASK { ?s ?p ?o }",
+    "ASK { <http://ex/nope> ?p ?o }",
+    "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
+    "SELECT * WHERE { ?s ?p ?o } LIMIT 0",
+    "SELECT * WHERE { ?s ?p ?o } OFFSET 1000",
+    "SELECT ?s WHERE { ?s <http://ex/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> }",
+    "SELECT ?s WHERE { ?s <http://ex/p> \"01\"^^<http://www.w3.org/2001/XMLSchema#integer> }",
+    "SELECT ?s WHERE { ?s <http://ex/p> \"x\"@EN }",
+    "SELECT ?s WHERE { ?s <http://ex/p> \"x\" }",
+    "SELECT ?o WHERE { <http://ex/u> <http://ex/p> ?o }",
+    "SELECT ?s WHERE { ?s <http://ex/n> ?n FILTER(?n > 5) }",
+    "SELECT ?o WHERE { ?s <http://ex/p> ?o } ORDER BY ?o",
+    "SELECT ?s ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 }",
+    "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }",
+];
+
+/// Builds a vortex store and a memory store over the same quads.
+async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
+    let context = RdfFusionContextBuilder::new(Arc::new(MemoryQuadStorage::new()))
+        .with_single_partition_session_config()
+        .build()
+        .unwrap();
+    let memory = Store::new(context);
+    memory
+        .load_from_reader(
+            std::io::Cursor::new(trig.as_bytes().to_vec()),
+            RdfFileScanOptions::with_format(RdfFormat::TriG),
+        )
+        .await
+        .unwrap();
+    let quads = memory
+        .quads_for_pattern(None, None, None, None)
+        .await
+        .unwrap()
+        .try_collect_to_vec()
+        .await
+        .unwrap();
+    let vortex = vortex_store_from_quads(
+        quads,
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::Mapped,
+        partitions,
+        None,
+    )
+    .await
+    .unwrap();
+    (vortex, memory)
+}
+
+/// Solutions spelled `?v=term`, sorted unless the query has an `ORDER BY`.
+async fn answers(store: &Store, query: &str) -> Vec<String> {
+    match store.query(query).await.unwrap() {
+        QueryResults::Boolean(b) => vec![b.to_string()],
+        QueryResults::Solutions(mut solutions) => {
+            let mut rows = Vec::new();
+            while let Some(solution) = solutions.next().await {
+                let solution = solution.unwrap();
+                rows.push(
+                    solution
+                        .iter()
+                        .map(|(v, t)| format!("?{}={t}", v.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if !query.contains("ORDER BY") {
+                rows.sort();
+            }
+            rows
+        }
+        QueryResults::Graph(_) => unreachable!("only SELECT and ASK are used"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vortex_answers_match_memory() {
+    for partitions in [1, 4] {
+        let (vortex, memory) = stores(DATA_TRIG, partitions).await;
+        for q in QUERIES {
+            let (mut actual, mut expected) =
+                (answers(&vortex, q).await, answers(&memory, q).await);
+            if q.contains("ORDER BY") {
+                // "01" and "1" (xsd:integer) tie under ORDER BY, so their relative order is
+                // unspecified. The sequence must agree once the tie is normalised, and the
+                // exact rows must agree as a multiset.
+                let normalize = |rows: &[String]| {
+                    rows.iter()
+                        .map(|r| r.replace("\"01\"^^", "\"1\"^^"))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    normalize(&actual),
+                    normalize(&expected),
+                    "{q} ({partitions} partitions)"
+                );
+                actual.sort();
+                expected.sort();
+            }
+            assert_eq!(actual, expected, "{q} ({partitions} partitions)");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphs_without_a_default_graph() {
+    let (vortex, memory) = stores(NO_DEFAULT_TRIG, 1).await;
+    let q = "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }";
+    let expected = answers(&memory, q).await;
+    assert!(!expected.is_empty());
+    assert_eq!(answers(&vortex, q).await, expected);
+}
