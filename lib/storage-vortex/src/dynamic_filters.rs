@@ -39,14 +39,7 @@ pub(crate) fn keeps_from_dynamic_filters(
 ) -> datafusion::common::Result<Vec<(QuadColumn, Keep)>> {
     let mut constraints = Constraints::default();
     for filter in filters {
-        for dynamic in dynamic_filters(filter) {
-            let Some(dynamic) = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>()
-            else {
-                continue;
-            };
-            let current = dynamic.current()?;
-            constraints = constraints.and(constraints_of(&current));
-        }
+        constraints = constraints.and(pushed_constraints(filter)?);
     }
 
     let mut keeps = Vec::new();
@@ -60,6 +53,25 @@ pub(crate) fn keeps_from_dynamic_filters(
     }
     keeps.sort_by_key(|(column, _)| *column as u8);
     Ok(keeps)
+}
+
+/// Returns the constraints of a pushed filter. Static parts are ignored: only dynamic filters
+/// reachable through conjunctions are read, as anything below another operator (`NOT`, `OR`, ...)
+/// is no necessary condition by itself.
+fn pushed_constraints(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> datafusion::common::Result<Constraints> {
+    if expr.is::<DynamicFilterPhysicalExpr>() {
+        return constraints_of(expr);
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        return Ok(
+            pushed_constraints(binary.left())?.and(pushed_constraints(binary.right())?)
+        );
+    }
+    Ok(Constraints::default())
 }
 
 /// Returns the dynamic filters inside `expr`, outermost first.
@@ -122,7 +134,7 @@ impl Constraint {
         }
         let (lo, hi) = self.range?;
         Some(Keep::range(
-            lo.max(0) as TermCode..(hi.max(-1) + 1) as TermCode,
+            lo.max(0) as TermCode..(hi.max(-1) as TermCode).saturating_add(1),
         ))
     }
 }
@@ -149,20 +161,29 @@ impl Constraints {
 }
 
 /// Returns the constraints that every row matching `expr` fulfills.
-fn constraints_of(expr: &Arc<dyn PhysicalExpr>) -> Constraints {
+///
+/// A dynamic filter is replaced by its current value.
+fn constraints_of(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> datafusion::common::Result<Constraints> {
+    if let Some(dynamic) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        return constraints_of(&dynamic.current()?);
+    }
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         if *binary.op() == Operator::And {
-            return constraints_of(binary.left()).and(constraints_of(binary.right()));
+            return Ok(
+                constraints_of(binary.left())?.and(constraints_of(binary.right())?)
+            );
         }
-        return bound(binary).unwrap_or_default();
+        return Ok(bound(binary).unwrap_or_default());
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
-        return in_list_constraints(in_list).unwrap_or_default();
+        return Ok(in_list_constraints(in_list).unwrap_or_default());
     }
     if let Some(case) = expr.downcast_ref::<CaseExpr>() {
         return case_constraints(case);
     }
-    Constraints::default()
+    Ok(Constraints::default())
 }
 
 fn int64(expr: &Arc<dyn PhysicalExpr>) -> Option<i64> {
@@ -236,7 +257,7 @@ fn is_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
 
 /// A row matches at most one branch, so a column is restricted to the union of its branches'
 /// constraints, if every branch constrains it.
-fn case_constraints(case: &CaseExpr) -> Constraints {
+fn case_constraints(case: &CaseExpr) -> datafusion::common::Result<Constraints> {
     let branches = case
         .when_then_expr()
         .iter()
@@ -244,9 +265,9 @@ fn case_constraints(case: &CaseExpr) -> Constraints {
         .chain(case.else_expr())
         .filter(|branch| !is_false(branch))
         .map(constraints_of)
-        .collect::<Vec<_>>();
+        .collect::<datafusion::common::Result<Vec<_>>>()?;
     let Some((first, rest)) = branches.split_first() else {
-        return Constraints::default();
+        return Ok(Constraints::default());
     };
 
     let mut result = Constraints::default();
@@ -282,7 +303,7 @@ fn case_constraints(case: &CaseExpr) -> Constraints {
             result.0.insert(name.clone(), Constraint { range, set });
         }
     }
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -427,6 +448,42 @@ mod tests {
             keeps_from_dynamic_filters(&filters, &columns()).unwrap(),
             vec![(QuadColumn::S, Keep::set([3]))]
         );
+    }
+
+    #[test]
+    fn nested_dynamic_filters_are_not_conjuncts() {
+        let inner = || dynamic(is_in("subject", [3]));
+        let not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(inner()));
+        assert_eq!(
+            keeps_from_dynamic_filters(&[not], &columns()).unwrap(),
+            vec![]
+        );
+        let or = bin(
+            inner(),
+            Operator::Or,
+            bin(c("object"), Operator::Eq, int(1)),
+        );
+        assert_eq!(
+            keeps_from_dynamic_filters(&[or], &columns()).unwrap(),
+            vec![]
+        );
+        // A dynamic filter below a conjunction is still read.
+        let conjunction = and(bin(c("object"), Operator::Eq, int(1)), inner());
+        assert_eq!(
+            keeps_from_dynamic_filters(&[conjunction], &columns()).unwrap(),
+            vec![(QuadColumn::S, Keep::set([3]))]
+        );
+    }
+
+    #[test]
+    fn one_sided_bounds_do_not_overflow() {
+        let keeps = keeps(bin(c("subject"), Operator::GtEq, int(5)));
+        assert_eq!(keeps.len(), 1);
+        let Keep::Range(lo, hi) = keeps[0].1 else {
+            panic!("expected a range");
+        };
+        assert_eq!(lo, 5);
+        assert!(hi > i64::MAX as TermCode);
     }
 
     #[test]
