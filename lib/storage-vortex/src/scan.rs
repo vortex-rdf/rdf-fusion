@@ -2,20 +2,28 @@
 
 use crate::VortexStorageError;
 use crate::convert::{codes_to_ids, equality_mask, graph_codes_to_ids};
+use crate::dynamic_filters::{contains_dynamic_filter, keeps_from_dynamic_filters};
+use crate::ordering::{declare_order_enabled, declared_ordering};
 use crate::pattern::ResolvedPattern;
-use crate::statistics::scan_statistics;
+use crate::statistics::{partition_count, partition_share, scan_statistics};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result as DFResult, Statistics, internal_err};
+use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr,
+};
 use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, SchedulingType,
+    Boundedness, EmissionType, SchedulingType, apply_expression_roots,
+};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
@@ -27,35 +35,59 @@ use datafusion::physical_plan::{
 };
 use futures::{Stream, StreamExt, TryStreamExt};
 use rdf_fusion_common::QuadPattern;
+use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::task::Poll;
+use tokio::sync::OnceCell;
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
-    CodeChunkStream, QuadColumn, TermCode, ViewStatistics, VortexRdfError, VortexRdfStore,
+    CodeChunkStream, Keep, QuadColumn, TermCode, ViewStatistics, VortexRdfError,
+    VortexRdfStore,
 };
 
 /// The metric counting the rows read from vortex-rdf, before the residual equality checks.
 const ROWS_READ: &str = "rows_read";
-/// The metric timing the waits for vortex-rdf: the graph keep and every code chunk.
+/// The metric timing the waits for vortex-rdf: the first poll's keeps, window and partitions,
+/// and every code chunk.
 const VORTEX_WAIT: &str = "vortex_wait";
+/// The metric counting the keeps of the first poll: the graph's and the dynamic filters'.
+const KEEPS_APPLIED: &str = "keeps_applied";
+/// The metric counting the codes of the first poll's set keeps.
+const KEEP_SET_CODES: &str = "keep_set_codes";
+/// The metric counting the windows of the first poll (one at most).
+const WINDOW_APPLIED: &str = "window_applied";
 
 /// How a scan reads its view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScanOptions {
     /// The most rows of one batch.
     pub batch_size: usize,
+    /// The partitions to aim for (see [`partition_count`]).
+    pub target_partitions: usize,
 }
 
-/// Scans the quads of a matched vortex-rdf view as `Int64` object ids, in one partition.
+/// Scans the quads of a matched vortex-rdf view as `Int64` object ids.
 ///
 /// The match (at planning) has bound the pattern's constants and, where it can, its graph. The
-/// first poll narrows the view to the active graphs the match could not express (a `keep` on
-/// the graph column). The scan then streams the code columns it needs, in batches of
-/// `batch_size` rows:
+/// first poll of any partition narrows the view once, for all partitions:
+/// - it keeps the active graphs the match could not express, and the codes that the dynamic
+///   filters pushed into the scan (e.g., by a hash join) still admit;
+/// - with a `fetch` and no residual equalities, it takes the view's first `fetch` rows;
+/// - it cuts the view into contiguous partitions, in the view's order.
+///
+/// Each partition then streams the code columns it needs, in batches of `batch_size` rows:
 /// - the ids are the view's code buffers, reinterpreted without a copy;
 /// - the graph column's default graph code is NULL;
 /// - repeated variables are checked on the codes, and the columns read only for these checks
-///   are dropped.
+///   are dropped;
+/// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
+///
+/// When the view's order is known, every partition declares it (see [`declared_ordering`]).
+/// The dynamic filters only narrow the scan: they are never evaluated, so the scan answers
+/// `PushedDown::No` for them.
+#[derive(Clone)]
 pub struct VortexQuadScanExec {
     /// The scanned pattern, as displayed.
     pattern: QuadPattern,
@@ -69,6 +101,16 @@ pub struct VortexQuadScanExec {
     /// The view's statistics, taken at planning.
     view_statistics: ViewStatistics,
     statistics: Arc<Statistics>,
+    /// The order of the rows of every partition.
+    ordering: Option<LexOrdering>,
+    /// The most rows the scan's consumer needs (a pushed-down `LIMIT`).
+    fetch: Option<usize>,
+    /// The number of partitions, at least one.
+    partitions: usize,
+    /// The dynamic filters pushed into the scan, read at the first poll.
+    dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// The view's partitions, cut by the first poll of any partition.
+    first_poll: Arc<OnceCell<Arc<[VortexRdfStore]>>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -98,13 +140,15 @@ impl VortexQuadScanExec {
             &schema,
             &resolved.outputs,
         ));
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&schema)),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        )
-        .with_scheduling_type(SchedulingType::Cooperative);
+        let ordering = declared_ordering(
+            view_statistics.sort_order,
+            &resolved,
+            &schema,
+            declare_order_enabled(),
+        );
+        let partitions =
+            partition_count(options.target_partitions, view_statistics.rows.upper_bound);
+        let properties = plan_properties(&schema, ordering.as_ref(), partitions);
         Ok(Self {
             pattern,
             view,
@@ -114,6 +158,11 @@ impl VortexQuadScanExec {
             options,
             view_statistics,
             statistics,
+            ordering,
+            fetch: None,
+            partitions,
+            dynamic_filters: Vec::new(),
+            first_poll: Arc::new(OnceCell::new()),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -124,15 +173,146 @@ impl VortexQuadScanExec {
         self.view_statistics.served_component
     }
 
-    /// The statistics of `partition` (`None` for all); the scan's only partition has them all.
+    /// The scan in `partitions` partitions (at least one), not yet polled.
+    pub(crate) fn with_partitions(&self, partitions: usize) -> Self {
+        let partitions = partitions.max(1);
+        Self {
+            partitions,
+            properties: Arc::new(plan_properties(
+                &self.schema,
+                self.ordering.as_ref(),
+                partitions,
+            )),
+            ..self.unpolled()
+        }
+    }
+
+    /// A copy of the scan that has not run: its own first poll and metrics.
+    fn unpolled(&self) -> Self {
+        Self {
+            first_poll: Arc::new(OnceCell::new()),
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The statistics of `partition` (`None` for all), a fair share of the scan's.
     fn statistics_of(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
         match partition {
-            None | Some(0) => Ok(Arc::clone(&self.statistics)),
+            None => Ok(Arc::clone(&self.statistics)),
+            Some(partition) if partition < self.partitions => {
+                Ok(Arc::new(partition_share(&self.statistics, self.partitions)))
+            }
             Some(partition) => internal_err!(
-                "VortexQuadScanExec has a single partition, but partition {partition} was requested"
+                "VortexQuadScanExec has {} partitions, but the statistics of partition {partition} were requested",
+                self.partitions
             ),
         }
     }
+
+    /// What the first poll needs, with the metrics of `partition`, which runs it if it is first.
+    fn prepare_first_poll(&self, partition: usize, vortex_wait: Time) -> FirstPoll {
+        let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
+        FirstPoll {
+            view: self.view.clone(),
+            graph_keep: self.resolved.graph_keep.clone(),
+            dynamic_filters: self.dynamic_filters.clone(),
+            columns: self
+                .resolved
+                .outputs
+                .iter()
+                .map(|output| (output.name.clone(), output.column))
+                .collect(),
+            // The rows the residual checks drop are unknown before the read: then the
+            // partitions stop after `fetch` rows instead.
+            window: self.fetch.filter(|_| self.resolved.equalities.is_empty()),
+            partitions: NonZeroUsize::new(self.partitions).unwrap_or(NonZeroUsize::MIN),
+            keeps_applied: counter(KEEPS_APPLIED),
+            keep_set_codes: counter(KEEP_SET_CODES),
+            window_applied: counter(WINDOW_APPLIED),
+            vortex_wait,
+        }
+    }
+}
+
+/// The properties of a scan of `schema` in `partitions` partitions, each in `ordering`.
+fn plan_properties(
+    schema: &SchemaRef,
+    ordering: Option<&LexOrdering>,
+    partitions: usize,
+) -> PlanProperties {
+    let equivalences = match ordering {
+        Some(ordering) => EquivalenceProperties::new_with_orderings(
+            Arc::clone(schema),
+            [ordering.clone()],
+        ),
+        None => EquivalenceProperties::new(Arc::clone(schema)),
+    };
+    PlanProperties::new(
+        equivalences,
+        Partitioning::UnknownPartitioning(partitions),
+        EmissionType::Incremental,
+        Boundedness::Bounded,
+    )
+    .with_scheduling_type(SchedulingType::Cooperative)
+}
+
+/// What the first poll of a scan needs to narrow and cut its view for all partitions.
+struct FirstPoll {
+    view: VortexRdfStore,
+    graph_keep: Option<Keep>,
+    dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// The quad column of each output field, by name.
+    columns: HashMap<String, QuadColumn>,
+    /// The rows to take from the start of the view, if any.
+    window: Option<usize>,
+    partitions: NonZeroUsize,
+    keeps_applied: Count,
+    keep_set_codes: Count,
+    window_applied: Count,
+    vortex_wait: Time,
+}
+
+impl FirstPoll {
+    /// The view, narrowed and cut into at most `partitions` pieces.
+    async fn run(self) -> DFResult<Arc<[VortexRdfStore]>> {
+        // In column order, the graph's last: a keep on the subject, which a store sorted by
+        // subject locates without a read, narrows first.
+        let mut keeps = keeps_from_dynamic_filters(&self.dynamic_filters, &self.columns)?;
+        keeps.extend(self.graph_keep.map(|keep| (QuadColumn::G, keep)));
+
+        let mut view = self.view;
+        if !keeps.is_empty() {
+            self.keeps_applied.add(keeps.len());
+            self.keep_set_codes.add(
+                keeps
+                    .iter()
+                    .map(|(_, keep)| match keep {
+                        Keep::Set(codes) => codes.len(),
+                        Keep::Range(..) => 0,
+                    })
+                    .sum(),
+            );
+            view = waited(&self.vortex_wait, view.keep_many(&keeps)).await?;
+        }
+        if let Some(limit) = self.window {
+            self.window_applied.add(1);
+            view = waited(&self.vortex_wait, view.window(0, limit)).await?;
+        }
+        let parts = waited(&self.vortex_wait, view.partitions(self.partitions)).await?;
+        Ok(parts.into())
+    }
+}
+
+/// The output of `future`, adding the time until it is there to `wait`.
+async fn waited<T>(
+    wait: &Time,
+    future: impl Future<Output = vortex_rdf_core::Result<T>>,
+) -> DFResult<T> {
+    let asked = Instant::now();
+    let output = future.await;
+    wait.add_elapsed(asked);
+    output.map_err(vortex_error)
 }
 
 // By hand, as the view has no `Debug`.
@@ -144,6 +324,10 @@ impl Debug for VortexQuadScanExec {
             .field("default_graph", &self.default_graph)
             .field("options", &self.options)
             .field("view_statistics", &self.view_statistics)
+            .field("ordering", &self.ordering)
+            .field("fetch", &self.fetch)
+            .field("partitions", &self.partitions)
+            .field("dynamic_filters", &self.dynamic_filters)
             .finish_non_exhaustive()
     }
 }
@@ -163,11 +347,35 @@ impl DisplayAs for VortexQuadScanExec {
                 write!(f, ", served={served}")?;
                 let rows = self.view_statistics.rows;
                 match rows.exact {
-                    Some(exact) => write!(f, ", rows={exact} (exact)"),
-                    None => write!(f, ", rows={} (bound)", rows.upper_bound),
+                    Some(exact) => write!(f, ", rows={exact} (exact)")?,
+                    None => write!(f, ", rows={} (bound)", rows.upper_bound)?,
                 }
+                write!(f, ", partitions={}", self.partitions)?;
+                if let Some(fetch) = self.fetch {
+                    write!(f, ", fetch={fetch}")?;
+                }
+                if let Some(ordering) = &self.ordering {
+                    write!(f, ", order=[{ordering}]")?;
+                }
+                if !self.dynamic_filters.is_empty() {
+                    write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?;
+                }
+                Ok(())
             }
-            DisplayFormatType::TreeRender => writeln!(f, "served={served}"),
+            DisplayFormatType::TreeRender => {
+                writeln!(f, "served={served}")?;
+                writeln!(f, "partitions={}", self.partitions)?;
+                if let Some(fetch) = self.fetch {
+                    writeln!(f, "fetch={fetch}")?;
+                }
+                if let Some(ordering) = &self.ordering {
+                    writeln!(f, "order=[{ordering}]")?;
+                }
+                if !self.dynamic_filters.is_empty() {
+                    writeln!(f, "dynamic_filters={}", self.dynamic_filters.len())?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -187,9 +395,9 @@ impl ExecutionPlan for VortexQuadScanExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
     ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        apply_expression_roots(&self.dynamic_filters, f)
     }
 
     fn with_new_children(
@@ -199,19 +407,38 @@ impl ExecutionPlan for VortexQuadScanExec {
         Ok(self)
     }
 
+    fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(self.unpolled()))
+    }
+
+    fn repartitioned(
+        &self,
+        target_partitions: usize,
+        _config: &ConfigOptions,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        let partitions =
+            partition_count(target_partitions, self.view_statistics.rows.upper_bound);
+        Ok((partitions != self.partitions).then(|| {
+            Arc::new(self.with_partitions(partitions)) as Arc<dyn ExecutionPlan>
+        }))
+    }
+
     fn execute(
         &self,
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition != 0 {
+        if partition >= self.partitions {
             return internal_err!(
-                "VortexQuadScanExec has a single partition, but partition {partition} was executed"
+                "VortexQuadScanExec has {} partitions, but partition {partition} was executed",
+                self.partitions
             );
         }
         let vortex_wait =
             MetricBuilder::new(&self.metrics).subset_time(VORTEX_WAIT, partition);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let first_poll = self.prepare_first_poll(partition, vortex_wait.clone());
+        let shared_parts = Arc::clone(&self.first_poll);
         let read_columns = self.resolved.read_columns();
         let chunk_batches = ChunkBatches::new(
             Arc::clone(&self.schema),
@@ -221,32 +448,29 @@ impl ExecutionPlan for VortexQuadScanExec {
             MetricBuilder::new(&self.metrics).counter(ROWS_READ, partition),
             baseline.elapsed_compute().clone(),
         );
-        let view = self.view.clone();
-        let resolved = Arc::clone(&self.resolved);
         let batch_size = self.options.batch_size.max(1);
 
-        // Nothing is read before the first poll.
+        // Nothing is read before the first poll, which every partition waits for.
         let batches = futures::stream::once(async move {
-            let view = match &resolved.graph_keep {
-                None => view,
-                Some(keep) => {
-                    let asked = Instant::now();
-                    let kept = view.keep(QuadColumn::G, keep).await;
-                    vortex_wait.add_elapsed(asked);
-                    kept.map_err(vortex_error)?
+            let parts = shared_parts.get_or_try_init(|| first_poll.run()).await?;
+            let chunks = match parts.get(partition) {
+                // The view was cut into fewer pieces.
+                None => futures::stream::empty().left_stream(),
+                Some(part) => {
+                    let chunks = part
+                        .code_chunks(&read_columns, batch_size)
+                        .map_err(vortex_error)?;
+                    timed(chunks, vortex_wait).right_stream()
                 }
             };
-            let chunks = view
-                .code_chunks(&read_columns, batch_size)
-                .map_err(vortex_error)?;
             Ok::<_, DataFusionError>(
-                timed(chunks, vortex_wait)
+                chunks
                     .map(move |chunk| chunk_batches.batch(chunk.map_err(vortex_error)?)),
             )
         })
         .try_flatten()
         .try_filter(|batch| futures::future::ready(batch.num_rows() > 0));
-        let mut batches = Box::pin(batches);
+        let mut batches = Box::pin(limited(batches, self.fetch));
         let batches = futures::stream::poll_fn(move |cx| {
             baseline.record_poll(batches.poll_next_unpin(cx))
         });
@@ -257,6 +481,41 @@ impl ExecutionPlan for VortexQuadScanExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        Some(Arc::new(Self {
+            fetch: limit,
+            ..self.unpolled()
+        }))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> DFResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let parent_filters = child_pushdown_result.parent_filters;
+        let filters = vec![PushedDown::No; parent_filters.len()];
+        let dynamic_filters: Vec<_> = parent_filters
+            .into_iter()
+            .map(|parent_filter| parent_filter.filter)
+            .filter(contains_dynamic_filter)
+            .collect();
+        let updated_node = (!dynamic_filters.is_empty()).then(|| {
+            let mut scan = self.unpolled();
+            scan.dynamic_filters.extend(dynamic_filters);
+            Arc::new(scan) as Arc<dyn ExecutionPlan>
+        });
+        Ok(FilterPushdownPropagation {
+            filters,
+            updated_node,
+        })
     }
 
     fn partition_statistics(
@@ -372,14 +631,53 @@ fn timed(
     })
 }
 
+/// `batches`, ending once `fetch` rows have been emitted (the last batch sliced to fit).
+fn limited(
+    batches: impl Stream<Item = DFResult<RecordBatch>> + Send + 'static,
+    fetch: Option<usize>,
+) -> impl Stream<Item = DFResult<RecordBatch>> + Send + 'static {
+    let mut remaining = fetch.unwrap_or(usize::MAX);
+    let mut batches = Box::pin(batches);
+    futures::stream::poll_fn(move |cx| {
+        if remaining == 0 {
+            return Poll::Ready(None);
+        }
+        batches.poll_next_unpin(cx).map_ok(|batch| {
+            let batch = if batch.num_rows() > remaining {
+                batch.slice(0, remaining)
+            } else {
+                batch
+            };
+            remaining -= batch.num_rows();
+            batch
+        })
+    })
+}
+
 fn vortex_error(error: VortexRdfError) -> DataFusionError {
     VortexStorageError::from(error).into()
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::test_util::{FIXTURE_STORES, Fixture, FixtureStore, quad_pattern};
+    use super::VortexQuadScanExec;
+    use crate::ordering::{declare_order_enabled, declared_ordering};
+    use crate::test_util::{
+        FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, partition_batches,
+        quad_pattern,
+    };
+    use datafusion::arrow::array::{AsArray, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion::common::stats::Precision;
+    use datafusion::config::ConfigOptions;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{
+        BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, in_list, lit,
+    };
+    use datafusion::physical_plan::filter_pushdown::{
+        ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+    };
     use datafusion::physical_plan::{
         ExecutionPlan, StatisticsArgs, StatisticsContext, displayable,
     };
@@ -387,6 +685,7 @@ mod tests {
         ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
     };
     use std::sync::Arc;
+    use vortex_rdf_core::IndexType;
 
     const A: &str = "<http://ex/a>";
     const B: &str = "<http://ex/b>";
@@ -442,10 +741,115 @@ mod tests {
     }
 
     fn num_rows(plan: &Arc<dyn ExecutionPlan>) -> Precision<usize> {
+        partition_num_rows(plan, None)
+    }
+
+    fn partition_num_rows(
+        plan: &Arc<dyn ExecutionPlan>,
+        partition: Option<usize>,
+    ) -> Precision<usize> {
         StatisticsContext::new()
-            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .compute(
+                plan.as_ref(),
+                &StatisticsArgs::new().with_partition(partition),
+            )
             .expect("statistics")
             .num_rows
+    }
+
+    /// 10,000 default-graph quads over three predicates (see `generated_nquads`), with the
+    /// secondary indexes, on file.
+    async fn generated() -> Fixture {
+        Fixture::from_nquads(
+            &generated_nquads(10_000),
+            FixtureStore::Mapped,
+            vec![IndexType::SecondaryByCopy],
+        )
+        .await
+    }
+
+    /// The spelling of `<http://ex/{name}>`.
+    fn ex(name: &str) -> Option<String> {
+        Some(format!("<http://ex/{name}>"))
+    }
+
+    fn scan_of(plan: &Arc<dyn ExecutionPlan>) -> &VortexQuadScanExec {
+        plan.downcast_ref::<VortexQuadScanExec>()
+            .expect("a vortex quad scan")
+    }
+
+    /// The scan `plan`, cut into `partitions` partitions.
+    fn partitioned(
+        plan: &Arc<dyn ExecutionPlan>,
+        partitions: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        Arc::new(scan_of(plan).with_partitions(partitions))
+    }
+
+    /// A dynamic filter over `columns` whose current value is `expr`.
+    fn dynamic(
+        columns: Vec<Arc<dyn PhysicalExpr>>,
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
+        let filter = DynamicFilterPhysicalExpr::new(columns, lit(true));
+        filter.update(expr).expect("the filter updates");
+        Arc::new(filter)
+    }
+
+    /// `plan` after a parent pushed `filters` into it, as the filter pushdown rule does.
+    fn pushed(
+        plan: &Arc<dyn ExecutionPlan>,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let result = ChildPushdownResult {
+            parent_filters: filters
+                .into_iter()
+                .map(|filter| ChildFilterPushdownResult {
+                    filter,
+                    child_results: vec![],
+                })
+                .collect(),
+            self_filters: vec![],
+        };
+        let propagation = plan
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                result,
+                &ConfigOptions::default(),
+            )
+            .expect("the filters push down");
+        assert!(
+            propagation
+                .filters
+                .iter()
+                .all(|filter| matches!(filter, PushedDown::No)),
+            "the scan never evaluates the filters itself"
+        );
+        propagation
+            .updated_node
+            .expect("the scan takes the dynamic filters")
+    }
+
+    fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<usize> {
+        plan.metrics()
+            .expect("metrics")
+            .sum_by_name(name)
+            .map(|value| value.as_usize())
+    }
+
+    /// Per row of `batches`, its ids in `columns`.
+    fn ids(batches: &[RecordBatch], columns: &[usize]) -> Vec<Vec<i64>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids: Vec<_> = columns
+                .iter()
+                .map(|&column| batch.column(column).as_primitive::<Int64Type>())
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(ids.iter().map(|ids| ids.value(row)).collect());
+            }
+        }
+        rows
     }
 
     #[tokio::test]
@@ -588,6 +992,208 @@ mod tests {
             let line = displayable(plan.as_ref()).one_line().to_string();
             assert!(line.starts_with("VortexQuadScanExec: "), "{kind:?}: {line}");
             assert!(line.contains("served=base"), "{kind:?}: {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_limits_rows() {
+        for kind in FIXTURE_STORES {
+            let fixture = Fixture::new(kind).await;
+            let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
+            for (fetch, rows) in [(2, 2), (0, 0), (100, 4)] {
+                let limited = plan
+                    .with_fetch(Some(fetch))
+                    .expect("the scan takes a fetch");
+                assert_eq!(limited.fetch(), Some(fetch), "{kind:?}");
+                assert_eq!(
+                    fixture.row_count(Arc::clone(&limited)).await,
+                    rows,
+                    "{kind:?}: fetch {fetch}"
+                );
+                if fetch > 0 {
+                    assert_eq!(metric(&limited, "window_applied"), Some(1), "{kind:?}");
+                }
+            }
+            // The first rows read fail the residual check, so the scan takes no window: it
+            // stops once it has emitted the row.
+            let repeated = fixture.scan(&default_graph("?x", "?p", "?x"), None).await;
+            let limited = repeated
+                .with_fetch(Some(1))
+                .expect("the scan takes a fetch");
+            assert_eq!(
+                fixture.rows(Arc::clone(&limited)).await,
+                spelled(&[&[A, Q]]),
+                "{kind:?}"
+            );
+            assert_eq!(metric(&limited, "window_applied"), Some(0), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partitions_cover_the_scan_exactly() {
+        let fixture = generated().await;
+        let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
+        let expected = fixture.rows(partitioned(&plan, 1)).await;
+        assert_eq!(expected.len(), 10_000);
+        let Precision::Inexact(total) = num_rows(&plan) else {
+            panic!("a non-empty scan has an inexact row count");
+        };
+        for n in 1..=4 {
+            let plan = partitioned(&plan, n);
+            assert_eq!(plan.properties().output_partitioning().partition_count(), n);
+            let mut rows = Vec::new();
+            for partition in 0..n {
+                rows.extend(fixture.partition_rows(&plan, partition).await);
+                assert_eq!(
+                    partition_num_rows(&plan, Some(partition)),
+                    Precision::Inexact(total.div_ceil(n)),
+                    "{n} partitions"
+                );
+            }
+            rows.sort();
+            assert_eq!(rows, expected, "{n} partitions");
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_keeps_narrow_without_losing_rows() {
+        let fixture = generated().await;
+        let plan = fixture
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+        let schema = plan.schema();
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let mut codes = Vec::new();
+        for i in [0, 3, 6] {
+            let code = fixture.code(&format!("<http://ex/s{i}>")).await;
+            codes.push(lit(code as i64));
+        }
+        let listed = |codes: &[Arc<dyn PhysicalExpr>]| {
+            in_list(Arc::clone(&subject), codes.to_vec(), &false, &schema)
+                .expect("an IN list")
+        };
+        let expected: Vec<Vec<Option<String>>> = [0, 3, 6]
+            .into_iter()
+            .map(|i| vec![ex(&format!("s{i}")), ex(&format!("o{i}"))])
+            .collect();
+
+        // CollectLeft: `subject IN (...)`.
+        let narrowed = pushed(
+            &plan,
+            vec![dynamic(vec![Arc::clone(&subject)], listed(&codes))],
+        );
+        assert_eq!(fixture.rows(Arc::clone(&narrowed)).await, expected);
+        assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
+        assert_eq!(metric(&narrowed, "keep_set_codes"), Some(3));
+
+        // Partitioned: a CASE over the hash partitions, each with its own IN list.
+        let case = CaseExpr::try_new(
+            Some(Arc::new(BinaryExpr::new(
+                Arc::clone(&subject),
+                Operator::Modulo,
+                lit(2i64),
+            ))),
+            vec![
+                (lit(0i64), listed(&codes[..2])),
+                (lit(1i64), listed(&codes[2..])),
+            ],
+            Some(lit(false)),
+        )
+        .expect("a CASE");
+        let narrowed = pushed(
+            &plan,
+            vec![dynamic(vec![Arc::clone(&subject)], Arc::new(case))],
+        );
+        assert_eq!(fixture.rows(narrowed).await, expected);
+
+        // A filter on a column the scan does not emit narrows nothing.
+        let wider = Schema::new(vec![
+            Field::new("s", DataType::Int64, false),
+            Field::new("o", DataType::Int64, false),
+            Field::new("x", DataType::Int64, true),
+        ]);
+        let other: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 2));
+        let filter =
+            in_list(Arc::clone(&other), codes, &false, &wider).expect("an IN list");
+        let unchanged = pushed(&plan, vec![dynamic(vec![other], filter)]);
+        assert_eq!(fixture.row_count(Arc::clone(&unchanged)).await, 3_334);
+        assert_eq!(metric(&unchanged, "keeps_applied"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn declared_order_holds_in_every_partition() {
+        let fixture = generated().await;
+        let mut declared = 0;
+        for pattern in [
+            default_graph("?s", "?p", "?o"),
+            default_graph("?s", "<http://ex/p1>", "?o"),
+        ] {
+            let plan = partitioned(&fixture.scan(&pattern, None).await, 4);
+            if let Some(ordering) = plan.properties().output_ordering() {
+                declared += 1;
+                let columns: Vec<usize> = ordering
+                    .iter()
+                    .map(|sort| {
+                        sort.expr
+                            .downcast_ref::<Column>()
+                            .expect("ordered by a column")
+                            .index()
+                    })
+                    .collect();
+                let mut rows = 0;
+                for partition in 0..4 {
+                    let ids = ids(&partition_batches(&plan, partition).await, &columns);
+                    assert!(
+                        ids.is_sorted(),
+                        "{pattern:?}: partition {partition} is not sorted by [{ordering}]"
+                    );
+                    rows += ids.len();
+                }
+                assert!(rows > 0, "{pattern:?}");
+            }
+            let scan = scan_of(&plan);
+            assert_eq!(
+                declared_ordering(
+                    scan.view_statistics.sort_order,
+                    &scan.resolved,
+                    &scan.schema,
+                    false
+                ),
+                None
+            );
+        }
+        assert_eq!(declared, if declare_order_enabled() { 2 } else { 0 });
+    }
+
+    #[tokio::test]
+    async fn explain_lists_the_pushdowns() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
+        let plan = partitioned(&plan, 4)
+            .with_fetch(Some(10))
+            .expect("the scan takes a fetch");
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let plan = pushed(&plan, vec![dynamic(vec![subject], lit(true))]);
+        let line = displayable(plan.as_ref()).one_line().to_string();
+        for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
+            assert!(line.contains(expected), "{expected}: {line}");
+        }
+        if declare_order_enabled() {
+            assert!(line.contains("order=["), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_state_reruns_the_first_poll() {
+        for kind in FIXTURE_STORES {
+            let fixture = Fixture::new(kind).await;
+            // The graph keep runs at the first poll.
+            let named = pattern(ActiveGraph::AnyNamedGraph, Some("g"), "?s", "?p", "?o");
+            let plan = fixture.scan(&named, None).await;
+            let rows = fixture.rows(Arc::clone(&plan)).await;
+            let reset = Arc::clone(&plan).reset_state().expect("the state resets");
+            assert_eq!(fixture.rows(Arc::clone(&reset)).await, rows, "{kind:?}");
+            assert_eq!(metric(&reset, "keeps_applied"), Some(1), "{kind:?}");
         }
     }
 }

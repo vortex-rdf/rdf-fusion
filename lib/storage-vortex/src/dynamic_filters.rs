@@ -20,11 +20,9 @@ use std::sync::Arc;
 use vortex_rdf_core::{Keep, QuadColumn, TermCode};
 
 /// The maximum number of values of an IN list that becomes a [`Keep::set`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const KEEP_SET_CAP: usize = 4096;
 
 /// Returns whether `expr` contains a [`DynamicFilterPhysicalExpr`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
     !dynamic_filters(expr).is_empty()
 }
@@ -32,7 +30,6 @@ pub(crate) fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
 /// Returns the keeps implied by the current values of the dynamic filters inside `filters`.
 ///
 /// `columns` maps the output field names of the scan to quad columns.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keeps_from_dynamic_filters(
     filters: &[Arc<dyn PhysicalExpr>],
     columns: &HashMap<String, QuadColumn>,

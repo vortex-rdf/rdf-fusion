@@ -132,6 +132,7 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
             self.dictionary.default_graph_code(),
             ScanOptions {
                 batch_size: session_state.config().batch_size(),
+                target_partitions: session_state.config().target_partitions(),
             },
         )?;
         Ok(Arc::new(scan))

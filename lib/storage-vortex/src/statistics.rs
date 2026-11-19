@@ -6,6 +6,33 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ScalarValue, Statistics};
 use vortex_rdf_core::{TermCode, ViewStatistics};
 
+/// The fewest rows worth a partition of their own.
+pub(crate) const MIN_ROWS_PER_PARTITION: usize = 65_536;
+
+/// The partitions of a scan of at most `rows` rows: one per `MIN_ROWS_PER_PARTITION` rows, at
+/// most `target_partitions` and at least one.
+pub(crate) fn partition_count(target_partitions: usize, rows: usize) -> usize {
+    target_partitions
+        .min(rows.div_ceil(MIN_ROWS_PER_PARTITION))
+        .max(1)
+}
+
+/// The statistics of one of `partitions` partitions of a scan with `statistics`: the row count
+/// and byte size divided (rounded up), still inexact. `Exact(0)` stays `Exact(0)`.
+pub(crate) fn partition_share(statistics: &Statistics, partitions: usize) -> Statistics {
+    let share = |value: Precision<usize>| match value {
+        Precision::Exact(0) => Precision::Exact(0),
+        Precision::Exact(value) | Precision::Inexact(value) => {
+            Precision::Inexact(value.div_ceil(partitions.max(1)))
+        }
+        Precision::Absent => Precision::Absent,
+    };
+    let mut statistics = statistics.clone();
+    statistics.num_rows = share(statistics.num_rows);
+    statistics.total_byte_size = share(statistics.total_byte_size);
+    statistics
+}
+
 /// The statistics of a scan that emits `outputs` (the fields of `schema`) from a view with
 /// `stats`.
 ///

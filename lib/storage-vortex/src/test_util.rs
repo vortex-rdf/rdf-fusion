@@ -6,7 +6,7 @@ use datafusion::arrow::datatypes::Int64Type;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::stream;
+use futures::{TryStreamExt, stream};
 use oxrdfio::{RdfFormat, RdfParser};
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, NamedNode, NamedNodePattern, QuadPattern, Term,
@@ -27,6 +27,19 @@ _:b1 <http://ex/p> <http://ex/c> .
 <http://ex/c> <http://ex/p> <http://ex/a> <http://ex/g1> .
 <http://ex/d> <http://ex/p> \"x\"@en <http://ex/g2> .
 ";
+
+/// "<http://ex/s{i}> <http://ex/p{i % 3}> <http://ex/o{i % 100}> .\n" for i in 0..n
+pub(crate) fn generated_nquads(n: usize) -> String {
+    (0..n)
+        .map(|i| {
+            format!(
+                "<http://ex/s{i}> <http://ex/p{}> <http://ex/o{}> .\n",
+                i % 3,
+                i % 100
+            )
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FixtureStore {
@@ -126,8 +139,24 @@ impl Fixture {
     /// Executes every partition of `plan` and spells its rows: each id decoded to its term's
     /// N-Triples spelling, `None` for NULL. The rows are sorted.
     pub async fn rows(&self, plan: Arc<dyn ExecutionPlan>) -> Vec<Vec<Option<String>>> {
+        let mut rows = self.spell(&execute(plan).await).await;
+        rows.sort();
+        rows
+    }
+
+    /// Rows of one partition, in stream order, spelled as in `rows`.
+    pub async fn partition_rows(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+    ) -> Vec<Vec<Option<String>>> {
+        self.spell(&partition_batches(plan, partition).await).await
+    }
+
+    /// The rows of `batches`, in order, spelled as in `rows`.
+    async fn spell(&self, batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
         let mut rows = Vec::new();
-        for batch in execute(plan).await {
+        for batch in batches {
             let mut columns: Vec<Vec<Option<String>>> = Vec::new();
             for column in batch.columns() {
                 let ids = column.as_primitive::<Int64Type>();
@@ -151,7 +180,6 @@ impl Fixture {
                 rows.push(columns.iter().map(|column| column[row].clone()).collect());
             }
         }
-        rows.sort();
         rows
     }
 
@@ -169,6 +197,18 @@ async fn execute(plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// The batches of one partition of `plan`, in stream order.
+pub(crate) async fn partition_batches(
+    plan: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+) -> Vec<RecordBatch> {
+    plan.execute(partition, Arc::new(TaskContext::default()))
+        .expect("partition executes")
+        .try_collect()
+        .await
+        .expect("partition streams")
 }
 
 /// "?x" becomes a variable; anything else goes through `Term::from_str` (the predicate must be

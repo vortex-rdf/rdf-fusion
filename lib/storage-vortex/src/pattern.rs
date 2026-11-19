@@ -50,7 +50,6 @@ impl ResolvedPattern {
     }
 
     /// Whether the match slot of `column` holds a constant.
-    #[allow(dead_code)] // used once the scan declares its output order
     pub fn is_bound(&self, column: QuadColumn) -> bool {
         match column {
             QuadColumn::S => self.subject.is_some(),
