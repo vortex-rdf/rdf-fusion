@@ -11,7 +11,7 @@ use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result as DFResult, Statistics, internal_err};
+use datafusion::common::{Result as DFResult, Statistics, exec_err, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
@@ -43,8 +43,8 @@ use std::task::Poll;
 use tokio::sync::OnceCell;
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
-    CodeChunkStream, Keep, QuadColumn, TermCode, ViewStatistics, VortexRdfError,
-    VortexRdfStore,
+    CodeChunkStream, Keep, QuadColumn, SortOrder, TermCode, ViewStatistics,
+    VortexRdfError, VortexRdfStore,
 };
 
 /// The metric counting the rows read from vortex-rdf, before the residual equality checks.
@@ -227,6 +227,7 @@ impl VortexQuadScanExec {
             // partitions stop after `fetch` rows instead.
             window: self.fetch.filter(|_| self.resolved.equalities.is_empty()),
             partitions: NonZeroUsize::new(self.partitions).unwrap_or(NonZeroUsize::MIN),
+            declared_from: self.ordering.as_ref().and(self.view_statistics.sort_order),
             keeps_applied: counter(KEEPS_APPLIED),
             keep_set_codes: counter(KEEP_SET_CODES),
             window_applied: counter(WINDOW_APPLIED),
@@ -267,6 +268,8 @@ struct FirstPoll {
     /// The rows to take from the start of the view, if any.
     window: Option<usize>,
     partitions: NonZeroUsize,
+    /// The view's order at planning, when the scan declared an ordering from it.
+    declared_from: Option<SortOrder>,
     keeps_applied: Count,
     keep_set_codes: Count,
     window_applied: Count,
@@ -300,8 +303,31 @@ impl FirstPoll {
             view = waited(&self.vortex_wait, view.window(0, limit)).await?;
         }
         let parts = waited(&self.vortex_wait, view.partitions(self.partitions)).await?;
+        if let Some(order) = self.declared_from {
+            ensure_order(&parts, order)?;
+        }
         Ok(parts.into())
     }
+}
+
+/// Fails unless every part of more than one row still reads in `order`, which the scan declared
+/// its ordering from at planning.
+///
+/// Keeps, windows and partitions keep a view's order, but for one case vortex-rdf documents: an
+/// in-memory view an index serves, whose kept column neither the base's code cache nor the
+/// index's probes read, is kept in base order. Its rows must not be emitted as ordered.
+fn ensure_order(parts: &[VortexRdfStore], order: SortOrder) -> DFResult<()> {
+    for part in parts {
+        let statistics = part.view_statistics().map_err(vortex_error)?;
+        if statistics.rows.upper_bound > 1 && statistics.sort_order != Some(order) {
+            return exec_err!(
+                "VortexQuadScanExec declared its rows in {order:?} order, but vortex-rdf reads \
+                 them in {:?} order; set RDF_FUSION_VORTEX_DECLARE_ORDER=0 to declare no order",
+                statistics.sort_order
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The output of `future`, adding the time until it is there to `wait`.
@@ -670,6 +696,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion::common::stats::Precision;
     use datafusion::config::ConfigOptions;
+    use datafusion::execution::TaskContext;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::{
@@ -679,13 +706,13 @@ mod tests {
         ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
     };
     use datafusion::physical_plan::{
-        ExecutionPlan, StatisticsArgs, StatisticsContext, displayable,
+        ExecutionPlan, StatisticsArgs, StatisticsContext, collect, displayable,
     };
     use rdf_fusion_common::{
         ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
     };
     use std::sync::Arc;
-    use vortex_rdf_core::IndexType;
+    use vortex_rdf_core::{IndexType, SortOrder};
 
     const A: &str = "<http://ex/a>";
     const B: &str = "<http://ex/b>";
@@ -1195,5 +1222,33 @@ mod tests {
             assert_eq!(fixture.rows(Arc::clone(&reset)).await, rows, "{kind:?}");
             assert_eq!(metric(&reset, "keeps_applied"), Some(1), "{kind:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn order_drift_fails_the_scan() {
+        if !declare_order_enabled() {
+            return;
+        }
+        let fixture = generated().await;
+        let plan = fixture
+            .scan(&default_graph("?s", "<http://ex/p1>", "?o"), None)
+            .await;
+        let scan = scan_of(&plan);
+        assert_eq!(scan.view_statistics.sort_order, Some(SortOrder::Posg));
+        assert!(scan.ordering.is_some());
+        // As if the first poll's view read in another order than the one planned (e.g., a keep
+        // of an in-memory served view that falls back to base order).
+        let mut drifted = scan.with_partitions(2);
+        drifted.view_statistics.sort_order = Some(SortOrder::Spog);
+        let drifted: Arc<dyn ExecutionPlan> = Arc::new(drifted);
+        let error = collect(drifted, Arc::new(TaskContext::default()))
+            .await
+            .expect_err("rows out of the declared order are never emitted");
+        assert!(
+            error
+                .to_string()
+                .contains("RDF_FUSION_VORTEX_DECLARE_ORDER"),
+            "{error}"
+        );
     }
 }
