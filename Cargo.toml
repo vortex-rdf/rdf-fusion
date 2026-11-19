@@ -15,6 +15,7 @@ members = [
   "lib/storage",
   "lib/storage-deltalake",
   "lib/storage-parquet",
+  "lib/storage-vortex",
   "lib/rdf-fusion",
   "lib/web",
   "lib/wasm",
@@ -62,6 +63,8 @@ url = "2.5"
 uuid = "1.24"
 quick_cache = "0.7"
 redb = "4.2.0"
+vortex-rdf-core = "0.15"
+vortex-buffer = { version = "0.90", features = ["arrow"] }
 
 # DataFusion and Related Dependencies (we try to keep them in-sync with DataFusion)
 foldhash = "0.2"
@@ -130,6 +133,7 @@ rdf-fusion-physical = { version = "=0.3.0", path = "lib/physical" }
 rdf-fusion-storage = { version = "=0.3.0", path = "lib/storage" }
 rdf-fusion-storage-deltalake = { version = "=0.3.0", path = "lib/storage-deltalake" }
 rdf-fusion-storage-parquet = { version = "=0.3.0", path = "lib/storage-parquet" }
+rdf-fusion-storage-vortex = { version = "=0.3.0", path = "lib/storage-vortex" }
 rdf-fusion-sparql-parser = { version = "=0.3.0", path = "lib/sparql-parser" }
 rdf-fusion = { version = "=0.3.0", path = "lib/rdf-fusion" }
 rdf-fusion-web = { version = "=0.3.0", path = "lib/web" }

@@ -1,0 +1,36 @@
+[package]
+name = "rdf-fusion-storage-vortex"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+description = "Read-only quad storage over vortex-rdf stores for RDF Fusion"
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+rdf-fusion-common.workspace = true
+rdf-fusion-encoding.workspace = true
+rdf-fusion-extensions.workspace = true
+rdf-fusion-logical.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+vortex-buffer.workspace = true
+vortex-rdf-core.workspace = true
+
+[dev-dependencies]
+oxrdfio.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true
+
+# Co-developing with a local vortex-rdf checkout: add this to the workspace Cargo.toml.
+# vortex-rdf `main` is on vortex 0.93, so `vortex-buffer` must move to "0.93" with it.
+# [patch.crates-io]
+# vortex-rdf-core = { path = "../vortex-rdf/core" }
