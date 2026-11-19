@@ -63,7 +63,6 @@ impl ResolvedPattern {
 
 /// The outcome of resolving a pattern.
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::large_enum_variant)] // short-lived; the interface fixes the variant's shape
 pub(crate) enum Resolution {
     /// The pattern cannot match any quad.
@@ -117,7 +116,6 @@ fn bound_names(pattern: &QuadPattern) -> [Option<String>; 4] {
 /// Resolves `pattern` for a store behind `dictionary`.
 ///
 /// `projection` indexes the outputs of `QuadPattern::compute_projected_components`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn resolve_pattern(
     pattern: &QuadPattern,
     projection: Option<&[usize]>,

@@ -76,7 +76,6 @@ pub struct VortexQuadScanExec {
 impl VortexQuadScanExec {
     /// A scan of `view`, the match of `resolved` for `pattern`, that emits `schema` (one field per
     /// output of `resolved`). Reads no rows: it only takes the view's statistics.
-    #[cfg_attr(not(test), allow(dead_code))] // until the storage snapshot plans scans
     pub(crate) fn try_new(
         pattern: QuadPattern,
         view: VortexRdfStore,

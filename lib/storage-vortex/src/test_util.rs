@@ -1,22 +1,18 @@
 //! The shared test fixture: a small Dictionary store, resident or file-mapped.
 
-use crate::VortexObjectIdDictionary;
-use crate::pattern::{Resolution, resolve_pattern};
-use crate::scan::{ScanOptions, VortexQuadScanExec};
+use crate::{VortexObjectIdDictionary, VortexQuadStorage};
 use datafusion::arrow::array::{AsArray, RecordBatch};
-use datafusion::arrow::datatypes::{Int64Type, SchemaRef};
+use datafusion::arrow::datatypes::Int64Type;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{ExecutionPlan, collect_partitioned};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::stream;
 use oxrdfio::{RdfFormat, RdfParser};
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, NamedNode, NamedNodePattern, QuadPattern, Term,
     TermPattern, TriplePattern, Variable,
 };
-use rdf_fusion_encoding::QuadStorageEncoding;
-use rdf_fusion_encoding::object_id::{ObjectIdDictionary, ObjectIdEncoding};
-use rdf_fusion_logical::quad_pattern::compute_quad_pattern_schema;
+use rdf_fusion_extensions::storage::QuadStorage;
 use std::str::FromStr;
 use std::sync::Arc;
 use vortex_rdf_core::{
@@ -106,56 +102,25 @@ impl Fixture {
             .unwrap_or_else(|| panic!("{spelling} is not in the fixture"))
     }
 
-    /// Builds the plan for `pattern`, as the storage snapshot does: the pattern's schema in the
-    /// ObjectId encoding over `self.dictionary`, projected by `projection`; an `EmptyExec` when
-    /// the pattern cannot match, else a scan of `store.match_pattern(..)` in batches of 2 rows.
+    /// Builds the plan for `pattern` through the storage snapshot, with batches of 2 rows.
     pub async fn scan(
         &self,
         pattern: &QuadPattern,
         projection: Option<Vec<usize>>,
     ) -> Arc<dyn ExecutionPlan> {
-        let encoding = QuadStorageEncoding::ObjectId(Arc::new(ObjectIdEncoding::new(
-            Arc::clone(&self.dictionary) as Arc<dyn ObjectIdDictionary>,
-        )));
-        let schema = compute_quad_pattern_schema(pattern, &encoding);
-        let schema: SchemaRef = match &projection {
-            None => Arc::clone(schema.inner()),
-            Some(projection) => Arc::new(
-                schema
-                    .as_arrow()
-                    .project(projection)
-                    .expect("valid projection"),
-            ),
-        };
-        let resolution =
-            resolve_pattern(pattern, projection.as_deref(), &self.dictionary)
-                .await
-                .expect("pattern resolves");
-        let resolved = match resolution {
-            Resolution::Empty => return Arc::new(EmptyExec::new(schema)),
-            Resolution::Resolved(resolved) => resolved,
-        };
-        let view = self
-            .store
-            .match_pattern(
-                resolved.subject.as_ref(),
-                resolved.predicate.as_ref(),
-                resolved.object.as_ref(),
-                resolved.graph.as_ref(),
-            )
+        let storage = VortexQuadStorage::from_store(self.store.clone())
             .await
-            .expect("pattern matches");
-        Arc::new(
-            VortexQuadScanExec::try_new(
-                pattern.clone(),
-                view,
-                resolved,
-                schema,
-                self.dictionary.default_graph_code(),
-                ScanOptions { batch_size: 2 },
-            )
-            .expect("scan builds"),
-        )
+            .expect("storage opens");
+        let state =
+            SessionContext::new_with_config(SessionConfig::new().with_batch_size(2))
+                .state();
+        storage
+            .snapshot()
+            .await
+            .expect("snapshot")
+            .scan_quad_pattern(pattern, projection, &state)
+            .await
+            .expect("scan plans")
     }
 
     /// Executes every partition of `plan` and spells its rows: each id decoded to its term's

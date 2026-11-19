@@ -5,10 +5,14 @@ mod dictionary;
 mod error;
 mod pattern;
 mod scan;
+mod snapshot;
 mod statistics;
+mod storage;
 #[cfg(test)]
 mod test_util;
 
 pub use dictionary::VortexObjectIdDictionary;
 pub use error::VortexStorageError;
 pub use scan::VortexQuadScanExec;
+pub use snapshot::VortexQuadStorageSnapshot;
+pub use storage::{VortexOpenMode, VortexQuadStorage};
