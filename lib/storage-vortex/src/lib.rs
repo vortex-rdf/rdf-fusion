@@ -13,8 +13,8 @@
 //! # async fn open() -> Result<(), rdf_fusion_storage_vortex::VortexStorageError> {
 //! use rdf_fusion_storage_vortex::{VortexOpenMode, VortexQuadStorage};
 //!
-//! // Memory-maps the file; `VortexOpenMode::InMemory` reads it into memory instead.
-//! let storage = VortexQuadStorage::open("data.vortex", VortexOpenMode::Mapped).await?;
+//! // Reads the file on demand; `VortexOpenMode::InMemory` loads it whole instead.
+//! let storage = VortexQuadStorage::open("data.vortex", VortexOpenMode::FileBacked).await?;
 //! # Ok(())
 //! # }
 //! ```

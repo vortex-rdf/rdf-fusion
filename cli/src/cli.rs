@@ -49,8 +49,8 @@ pub struct StorageConfigArgs {
     /// The default depends on the storage type: `object-id` for `vortex` and `string` otherwise.
     #[arg(long)]
     pub encoding: Option<String>,
-    /// Loads the vortex store into memory instead of memory-mapping it (only for the `vortex`
-    /// storage).
+    /// Loads the vortex store whole into memory (only for the `vortex` storage). Without it,
+    /// the store is file-backed: it reads the file on demand.
     ///
     /// The environment variable `RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION` (a positive integer,
     /// 65536 by default) sets the fewest rows that a vortex scan partition holds.

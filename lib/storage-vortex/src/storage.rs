@@ -20,9 +20,9 @@ use vortex_rdf_core::{LayoutStrategy, VortexRdfStore};
 /// How [`VortexQuadStorage::open`] reads a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VortexOpenMode {
-    /// Memory-map the file and read it on demand.
+    /// File-backed: the store reads the file on demand (`VortexRdfStore::from_file`).
     #[default]
-    Mapped,
+    FileBacked,
     /// Read the whole file into memory.
     InMemory,
 }
@@ -48,7 +48,9 @@ impl VortexQuadStorage {
         mode: VortexOpenMode,
     ) -> Result<Self, VortexStorageError> {
         let store = match mode {
-            VortexOpenMode::Mapped => VortexRdfStore::from_file(path.as_ref()).await?,
+            VortexOpenMode::FileBacked => {
+                VortexRdfStore::from_file(path.as_ref()).await?
+            }
             VortexOpenMode::InMemory => {
                 VortexRdfStore::from_file_in_memory(path.as_ref()).await?
             }
@@ -192,7 +194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opens_files_mapped_and_in_memory() {
+    async fn opens_file_backed_and_in_memory_stores() {
         let fixture = fixture().await;
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("store.vortex");
@@ -201,7 +203,7 @@ mod tests {
             .await
             .expect("store is written");
         let state = SessionContext::new().state();
-        for mode in [VortexOpenMode::Mapped, VortexOpenMode::InMemory] {
+        for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
             let storage = VortexQuadStorage::open(&path, mode)
                 .await
                 .expect("store opens");

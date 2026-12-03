@@ -211,7 +211,7 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
             let mode = if args.storage.vortex_in_memory {
                 VortexOpenMode::InMemory
             } else {
-                VortexOpenMode::Mapped
+                VortexOpenMode::FileBacked
             };
             let storage = VortexQuadStorage::open(path, mode)
                 .await

@@ -93,7 +93,7 @@ pub(crate) struct ScanOptions {
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
 /// When the view's order is known, every partition declares it (see [`declared_ordering`]); an
-/// index's order (`Posg`, `Ospg`) only for a view on file.
+/// index's order (`Posg`, `Ospg`) only for a file-backed view.
 /// The dynamic filters only narrow the scan: they are never evaluated, so the scan answers
 /// `PushedDown::No` for them.
 #[derive(Clone)]
@@ -154,7 +154,7 @@ impl VortexQuadScanExec {
         ));
         // The order is declared now, but the keeps run at the first poll. A keep may read an
         // in-memory view an index serves in base order (see `ensure_order`): that still holds
-        // `Spog`, but not the index's order, which is only declared for a view on file.
+        // `Spog`, but not the index's order, which is only declared for a file-backed view.
         let order = view_statistics
             .sort_order
             .filter(|order| *order == SortOrder::Spog || view_statistics.file_backed);
@@ -861,11 +861,11 @@ mod tests {
     }
 
     /// 10,000 default-graph quads over three predicates (see `generated_nquads`), with the
-    /// secondary indexes, on file.
+    /// secondary indexes, file-backed.
     async fn generated() -> Fixture {
         Fixture::from_nquads(
             &generated_nquads(10_000),
-            FixtureStore::Mapped,
+            FixtureStore::FileBacked,
             vec![IndexType::SecondaryByCopy],
         )
         .await
@@ -1075,8 +1075,8 @@ mod tests {
             let rows = num_rows(&fixture.scan(&default_graph("?s", P, "?o"), None).await);
             match kind {
                 FixtureStore::Resident => assert_eq!(rows, Precision::Inexact(3)),
-                // A file view may only know a bound: its filter is still to be run.
-                FixtureStore::Mapped => assert!(
+                // A file-backed view may only know a bound: its filter is still to be run.
+                FixtureStore::FileBacked => assert!(
                     matches!(rows, Precision::Inexact(n) if (3..=6).contains(&n)),
                     "{rows:?}"
                 ),
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_orders_are_declared_only_on_file() {
+    async fn index_orders_are_declared_only_for_file_backed_views() {
         let fixture = Fixture::from_nquads(
             &generated_nquads(10_000),
             FixtureStore::Resident,

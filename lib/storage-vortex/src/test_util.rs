@@ -1,4 +1,4 @@
-//! The shared test fixture: a small Dictionary store, resident or file-mapped.
+//! The shared test fixture: a small Dictionary store, resident or file-backed.
 
 use crate::{VortexObjectIdDictionary, VortexQuadStorage};
 use datafusion::arrow::array::{AsArray, RecordBatch};
@@ -44,11 +44,11 @@ pub(crate) fn generated_nquads(n: usize) -> String {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FixtureStore {
     Resident,
-    Mapped,
+    FileBacked,
 }
 
 pub(crate) const FIXTURE_STORES: [FixtureStore; 2] =
-    [FixtureStore::Resident, FixtureStore::Mapped];
+    [FixtureStore::Resident, FixtureStore::FileBacked];
 
 pub(crate) struct Fixture {
     pub store: VortexRdfStore,
@@ -57,8 +57,8 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    /// Builds a Dictionary store from N-Quads, resident or written to a file and
-    /// mapped back.
+    /// Builds a Dictionary store from N-Quads, resident or written to a file and opened
+    /// file-backed.
     pub async fn from_nquads(nquads: &str, kind: FixtureStore, indexes: Indexes) -> Self {
         let quads: Vec<Result<RawQuad, VortexRdfError>> =
             RdfParser::from_format(RdfFormat::NQuads)
@@ -75,7 +75,7 @@ impl Fixture {
 
         let (store, dir) = match kind {
             FixtureStore::Resident => (built, None),
-            FixtureStore::Mapped => {
+            FixtureStore::FileBacked => {
                 let dir = tempfile::tempdir().expect("temp dir");
                 let path = dir.path().join("store.vortex");
                 let bytes = built.to_bytes().await.expect("store serializes");

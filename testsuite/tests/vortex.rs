@@ -79,7 +79,7 @@ async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
     let vortex = vortex_store_from_quads(
         quads,
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::Mapped,
+        VortexOpenMode::FileBacked,
         partitions,
         None,
     )

@@ -451,14 +451,14 @@ async fn w3c_sparql11_tsv_evaluation() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn w3c_sparql10_query_evaluation_vortex_by_copy_mapped() -> Result<()> {
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_file_backed() -> Result<()> {
     W3CSparqlTestSuiteBuilder::load_manifest(
         "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
     )
     .await?
     .with_store_factory(vortex_store_factory(
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::Mapped,
+        VortexOpenMode::FileBacked,
         1,
     ))
     .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
@@ -493,14 +493,15 @@ async fn w3c_sparql10_query_evaluation_vortex_by_reference_in_memory() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w3c_sparql10_query_evaluation_vortex_by_copy_mapped_partitioned() -> Result<()> {
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_file_backed_partitioned()
+-> Result<()> {
     W3CSparqlTestSuiteBuilder::load_manifest(
         "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
     )
     .await?
     .with_store_factory(vortex_store_factory(
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::Mapped,
+        VortexOpenMode::FileBacked,
         4,
     ))
     .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
@@ -514,14 +515,14 @@ async fn w3c_sparql10_query_evaluation_vortex_by_copy_mapped_partitioned() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn w3c_sparql11_query_evaluation_vortex_by_copy_mapped() -> Result<()> {
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_file_backed() -> Result<()> {
     W3CSparqlTestSuiteBuilder::load_manifest(
         "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
     )
     .await?
     .with_store_factory(vortex_store_factory(
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::Mapped,
+        VortexOpenMode::FileBacked,
         1,
     ))
     .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
@@ -556,14 +557,15 @@ async fn w3c_sparql11_query_evaluation_vortex_by_reference_in_memory() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w3c_sparql11_query_evaluation_vortex_by_copy_mapped_partitioned() -> Result<()> {
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_file_backed_partitioned()
+-> Result<()> {
     W3CSparqlTestSuiteBuilder::load_manifest(
         "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
     )
     .await?
     .with_store_factory(vortex_store_factory(
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::Mapped,
+        VortexOpenMode::FileBacked,
         4,
     ))
     .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
