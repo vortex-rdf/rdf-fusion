@@ -92,7 +92,7 @@ pub(crate) struct ScanOptions {
 ///   are dropped;
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
-/// When the view's order is known, every partition declares it (see [`declared_ordering`]); an
+/// When the view's order is known, every partition declares it (see `declared_ordering`); an
 /// index's order (`Posg`, `Ospg`) only for a file-backed view.
 /// The dynamic filters only narrow the scan: they are never evaluated, so the scan answers
 /// `PushedDown::No` for them.
