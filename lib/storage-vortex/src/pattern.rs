@@ -49,6 +49,16 @@ impl ResolvedPattern {
         columns
     }
 
+    /// Whether a matched row can lie in the default graph, whose code is `default`: neither the
+    /// constant graph nor the graph keep rules it out.
+    pub fn may_match_default_graph(&self, default: TermCode) -> bool {
+        self.graph.as_ref().is_none_or(GraphName::is_default_graph)
+            && self
+                .graph_keep
+                .as_ref()
+                .is_none_or(|keep| keep.admits(default))
+    }
+
     /// Whether the match slot of `column` holds a constant.
     pub fn is_bound(&self, column: QuadColumn) -> bool {
         match column {

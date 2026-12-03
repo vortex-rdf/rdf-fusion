@@ -103,7 +103,8 @@ pub struct VortexQuadScanExec {
     /// The view the pattern's constants matched.
     view: VortexRdfStore,
     resolved: Arc<ResolvedPattern>,
-    /// The code of the default graph, which is NULL in the graph column.
+    /// The code of the default graph, which is NULL in the graph column. `None` when no matched
+    /// row can lie in the default graph (e.g., `GRAPH ?g`), so the graph ids get no null mask.
     default_graph: Option<TermCode>,
     schema: SchemaRef,
     options: ScanOptions,
@@ -166,6 +167,9 @@ impl VortexQuadScanExec {
             options.min_rows_per_partition,
         );
         let properties = plan_properties(&schema, ordering.as_ref(), partitions);
+        // Without a default-graph row there is nothing to make NULL, so no mask is built.
+        let default_graph =
+            default_graph.filter(|&code| resolved.may_match_default_graph(code));
         Ok(Self {
             pattern,
             view,
@@ -768,7 +772,7 @@ mod tests {
         FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, partition_batches,
         quad_pattern,
     };
-    use datafusion::arrow::array::{AsArray, RecordBatch};
+    use datafusion::arrow::array::{Array, AsArray, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion::common::stats::Precision;
     use datafusion::config::ConfigOptions;
@@ -1053,6 +1057,44 @@ mod tests {
                 spelled(&[&[A, A, P, B]]),
                 "{kind:?}"
             );
+        }
+    }
+
+    /// For `GRAPH ?g { ?s ?p ?o }` over `active_graph`: how many batches carry a null mask on
+    /// the graph column, and how many graph ids are NULL.
+    async fn graph_nulls(fixture: &Fixture, active_graph: ActiveGraph) -> (usize, usize) {
+        let plan = fixture
+            .scan(&pattern(active_graph, Some("g"), "?s", "?p", "?o"), None)
+            .await;
+        let batches = collect(plan, Arc::new(TaskContext::default()))
+            .await
+            .expect("the scan runs");
+        let graphs = || batches.iter().map(|batch| batch.column(0));
+        (
+            graphs().filter(|ids| ids.nulls().is_some()).count(),
+            graphs().map(|ids| ids.null_count()).sum(),
+        )
+    }
+
+    #[tokio::test]
+    async fn graph_ids_get_a_null_mask_only_where_the_default_graph_can_match() {
+        for kind in FIXTURE_STORES {
+            let fixture = Fixture::new(kind).await;
+            // `GRAPH ?g` ranges over the named graphs only: no row can be the default graph.
+            assert_eq!(
+                graph_nulls(&fixture, ActiveGraph::AnyNamedGraph).await,
+                (0, 0),
+                "{kind:?}"
+            );
+            // Over all graphs, or a union that holds the default graph, its four quads still
+            // come out NULL.
+            let g1 = GraphName::NamedNode(NamedNode::new_unchecked("http://ex/g1"));
+            let union = ActiveGraph::Union(vec![g1, GraphName::DefaultGraph]);
+            for active_graph in [ActiveGraph::AllGraphs, union] {
+                let (masks, nulls) = graph_nulls(&fixture, active_graph).await;
+                assert!(masks > 0, "{kind:?}");
+                assert_eq!(nulls, 4, "{kind:?}");
+            }
         }
     }
 
