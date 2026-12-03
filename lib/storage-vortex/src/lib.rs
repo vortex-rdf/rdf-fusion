@@ -2,7 +2,7 @@
 //!
 //! # What it is
 //!
-//! [`VortexQuadStorage`] serves a vortex-rdf store with the Dictionary layout and no append tail.
+//! [`VortexQuadStorage`] serves a vortex-rdf store with a Dictionary layout.
 //! It is read-only: transactions are refused. The store's `u64` term codes become RDF Fusion's
 //! `Int64` object ids without a copy, and [`VortexObjectIdDictionary`] decodes them back to terms.
 //! The default graph's code is NULL in the graph column.

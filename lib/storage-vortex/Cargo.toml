@@ -29,8 +29,3 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true
-
-# Co-developing with a local vortex-rdf checkout: add this to the workspace Cargo.toml.
-# vortex-rdf `main` is on vortex 0.93, so `vortex-buffer` must move to "0.93" with it.
-# [patch.crates-io]
-# vortex-rdf-core = { path = "../vortex-rdf/core" }
