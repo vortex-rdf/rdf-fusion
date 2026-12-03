@@ -130,9 +130,9 @@ impl Constraint {
             ));
         }
         let (lo, hi) = self.range?;
-        Some(Keep::range(
-            lo.max(0) as TermCode..(hi.max(-1) as TermCode).saturating_add(1),
-        ))
+        // Ids are never negative, so an upper bound below zero keeps no code.
+        let end = TermCode::try_from(hi).map_or(0, |hi| hi.saturating_add(1));
+        Some(Keep::range(lo.max(0) as TermCode..end))
     }
 }
 
@@ -514,6 +514,27 @@ mod tests {
         };
         assert_eq!(lo, 5);
         assert!(hi > i64::MAX as TermCode);
+    }
+
+    #[test]
+    fn upper_bounds_below_zero_keep_no_code() {
+        // Ids are never negative, so no row passes these filters.
+        for expr in [
+            bin(c("subject"), Operator::Lt, int(0)),
+            bin(c("subject"), Operator::LtEq, int(-5)),
+            within("subject", 5, -1),
+        ] {
+            let result = keeps(expr);
+            assert!(
+                matches!(result.as_slice(), [(QuadColumn::S, keep)] if keep.is_empty()),
+                "{result:?}"
+            );
+        }
+        // An upper bound of zero still keeps code 0.
+        assert_eq!(
+            keeps(bin(c("subject"), Operator::Lt, int(1))),
+            vec![(QuadColumn::S, Keep::Range(0, 1))]
+        );
     }
 
     #[test]
