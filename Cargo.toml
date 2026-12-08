@@ -24,7 +24,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-dev"
 authors = ["Tobias Schwarzinger <tobias.schwarzinger@tuwien.ac.at>"]
 license = "Apache-2.0"
 edition = "2024"
@@ -45,6 +45,7 @@ clap_mangen = "0.3"
 console-subscriber = "0.5"
 csv = "1.4"
 futures = "0.3"
+indexmap = "2.14"
 itertools = "0.15"
 md-5 = "0.11"
 object_store = "0.13"
@@ -60,22 +61,22 @@ thiserror = "2.0"
 time = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 url = "2.5"
-uuid = "1.24"
+uuid = "1.29"
 quick_cache = "0.7"
-redb = "4.2.0"
+redb = "5.0"
 vortex-rdf-core = "0.15"
 vortex-buffer = { version = "0.90", features = ["arrow"] }
 
 # DataFusion and Related Dependencies (we try to keep them in-sync with DataFusion)
 foldhash = "0.2"
-arrow-string = "59.2"
-datafusion = "55.0"
-datafusion-common = "55.0"
-datafusion-expr = "55.0"
-datafusion-datasource = "55.0"
+arrow-string = "59.3"
+datafusion = "55.3"
+datafusion-common = "55.3"
+datafusion-expr = "55.3"
+datafusion-datasource = "55.3"
 deltalake = { version = "1.1", features = ["datafusion", "datafusion-ext"] }
-reqwest = { version = "0.12", features = ["stream"] }
-tokio = { version = "1.52", features = ["rt", "sync", "macros"] }
+reqwest = { version = "0.13", features = ["stream"] }
+tokio = { version = "1.54", features = ["rt", "sync", "macros"] }
 
 # Logging / Tracing
 
@@ -86,7 +87,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["typed-header"] }
-axum-test = "21.0"
+axum-test = "21.1"
 console_error_panic_hook = "0.1"
 headers = "0.4"
 headers-accept = "0.3"
@@ -102,7 +103,8 @@ web-sys = "0.3"
 
 assert_cmd = "2.2"
 criterion = { version = "0.8", features = ["async_tokio"] }
-insta = { version = "1.48", features = ["filters"] }
+gungraun = "0.20"
+insta = { version = "1.49", features = ["filters"] }
 prettytable-rs = "0.10"
 text-diff = "0.4"
 tempfile = "3.27"
@@ -120,23 +122,25 @@ oxiri = "0.2"
 oxrdf = "0.3"
 oxrdfio = { version = "0.2", features = ["async-tokio"] }
 sparesults = { version = "0.3", features = ["async-tokio"] }
+spareval = "0.2"
+spargebra = "0.4"
 
 # Internal dependencies
-rdf-fusion-compute = { version = "=0.3.0", path = "lib/compute" }
-rdf-fusion-extensions = { version = "=0.3.0", path = "lib/extensions" }
-rdf-fusion-common = { version = "=0.3.0", path = "lib/common" }
-rdf-fusion-encoding = { version = "=0.3.0", path = "lib/encoding" }
-rdf-fusion-execution = { version = "=0.3.0", path = "lib/execution" }
-rdf-fusion-functions = { version = "=0.3.0", path = "lib/functions" }
-rdf-fusion-logical = { version = "=0.3.0", path = "lib/logical" }
-rdf-fusion-physical = { version = "=0.3.0", path = "lib/physical" }
-rdf-fusion-storage = { version = "=0.3.0", path = "lib/storage" }
-rdf-fusion-storage-deltalake = { version = "=0.3.0", path = "lib/storage-deltalake" }
-rdf-fusion-storage-parquet = { version = "=0.3.0", path = "lib/storage-parquet" }
-rdf-fusion-storage-vortex = { version = "=0.3.0", path = "lib/storage-vortex" }
-rdf-fusion-sparql-parser = { version = "=0.3.0", path = "lib/sparql-parser" }
-rdf-fusion = { version = "=0.3.0", path = "lib/rdf-fusion" }
-rdf-fusion-web = { version = "=0.3.0", path = "lib/web" }
+rdf-fusion-compute = { version = "=0.4.0-dev", path = "lib/compute" }
+rdf-fusion-extensions = { version = "=0.4.0-dev", path = "lib/extensions" }
+rdf-fusion-common = { version = "=0.4.0-dev", path = "lib/common" }
+rdf-fusion-encoding = { version = "=0.4.0-dev", path = "lib/encoding" }
+rdf-fusion-execution = { version = "=0.4.0-dev", path = "lib/execution" }
+rdf-fusion-functions = { version = "=0.4.0-dev", path = "lib/functions" }
+rdf-fusion-logical = { version = "=0.4.0-dev", path = "lib/logical" }
+rdf-fusion-physical = { version = "=0.4.0-dev", path = "lib/physical" }
+rdf-fusion-storage = { version = "=0.4.0-dev", path = "lib/storage" }
+rdf-fusion-storage-deltalake = { version = "=0.4.0-dev", path = "lib/storage-deltalake" }
+rdf-fusion-storage-parquet = { version = "=0.4.0-dev", path = "lib/storage-parquet" }
+rdf-fusion-storage-vortex = { version = "=0.4.0-dev", path = "lib/storage-vortex" }
+rdf-fusion-sparql-parser = { version = "=0.4.0-dev", path = "lib/sparql-parser" }
+rdf-fusion = { version = "=0.4.0-dev", path = "lib/rdf-fusion" }
+rdf-fusion-web = { version = "=0.4.0-dev", path = "lib/web" }
 
 [profile.dev]
 # TODO: Remove once DF join estimation does not overflow
@@ -211,6 +215,13 @@ debug = true
 strip = false
 
 [profile.profiling-nonlto.package.snmalloc-sys]
+debug = false
+
+[profile.bench]
+debug = "line-tables-only"
+strip = false
+
+[profile.bench.package.snmalloc-sys]
 debug = false
 
 [workspace.lints.clippy]

@@ -1,9 +1,8 @@
 use crate::expr::scalars::try_extract_scalar_term;
-use crate::expr::unwrap_encoding_changes;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use crate::expr::{expr_data_type, unwrap_encoding_changes};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, plan_datafusion_err};
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, lit};
 use datafusion::optimizer::utils::NamePreserver;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -58,36 +57,89 @@ impl SimplifySparqlExpressionsRule {
         scalar_function: ScalarFunction,
         input_schema: &DFSchema,
     ) -> DFResult<Transformed<Expr>> {
-        let function_name = scalar_function.func.name();
-        let builtin = BuiltinName::try_from(function_name);
-        let Ok(builtin) = builtin else {
+        let Some(candidate) = RewriteCandidate::from_name(scalar_function.func.name())
+        else {
             return Ok(Transformed::no(Expr::ScalarFunction(scalar_function)));
         };
 
-        match builtin {
-            BuiltinName::IsCompatible => {
+        match candidate {
+            RewriteCandidate::IsCompatible => {
                 try_replace_is_compatible_with_equality(scalar_function, input_schema)
             }
-            BuiltinName::Equal => try_replace_equality_with_same_term(
+            RewriteCandidate::Equal => try_replace_equality_with_same_term(
                 &self.encodings,
                 self.function_registry.as_ref(),
                 input_schema,
                 scalar_function,
             ),
-            BuiltinName::EffectiveBooleanValue => {
+            RewriteCandidate::EffectiveBooleanValue => {
                 try_replace_boolean_round_trip(scalar_function)
             }
-            BuiltinName::DecodeTerm => {
+            RewriteCandidate::DecodeTerm => {
                 if let Some(arg) = scalar_function.args.first() {
-                    let dt = arg.get_type(input_schema);
+                    let dt = expr_data_type(arg, input_schema);
                     if let Ok(datafusion::arrow::datatypes::DataType::Struct(_)) = dt {
                         return Ok(Transformed::yes(scalar_function.args[0].clone()));
                     }
                 }
                 Ok(Transformed::no(Expr::ScalarFunction(scalar_function)))
             }
-            _ => Ok(Transformed::no(Expr::ScalarFunction(scalar_function))),
         }
+    }
+}
+
+/// The built-ins that [`SimplifySparqlExpressionsRule`] may rewrite.
+///
+/// This enum is the single source of truth for the rewrite candidates. It is used for quickly
+/// checking whether a plan node must be processed at all (see [`contains_rewrite_candidate`]) and
+/// for dispatching the rewrites (see [`SimplifySparqlExpressionsRule::try_rewrite_expression`]).
+/// Adding a rewrite for another built-in requires adding a variant here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewriteCandidate {
+    IsCompatible,
+    Equal,
+    EffectiveBooleanValue,
+    DecodeTerm,
+}
+
+impl RewriteCandidate {
+    /// All rewrite candidates.
+    const ALL: [RewriteCandidate; 4] = [
+        RewriteCandidate::IsCompatible,
+        RewriteCandidate::Equal,
+        RewriteCandidate::EffectiveBooleanValue,
+        RewriteCandidate::DecodeTerm,
+    ];
+
+    /// Returns the corresponding [`BuiltinName`].
+    #[cfg(test)]
+    fn builtin(self) -> BuiltinName {
+        match self {
+            RewriteCandidate::IsCompatible => BuiltinName::IsCompatible,
+            RewriteCandidate::Equal => BuiltinName::Equal,
+            RewriteCandidate::EffectiveBooleanValue => BuiltinName::EffectiveBooleanValue,
+            RewriteCandidate::DecodeTerm => BuiltinName::DecodeTerm,
+        }
+    }
+
+    /// Returns the name of the built-in, as used by its UDF.
+    fn name(self) -> &'static str {
+        match self {
+            RewriteCandidate::IsCompatible => "IS_COMPATIBLE",
+            RewriteCandidate::Equal => "EQ",
+            RewriteCandidate::EffectiveBooleanValue => "EBV",
+            RewriteCandidate::DecodeTerm => "DECODE_PT",
+        }
+    }
+
+    /// Returns the rewrite candidate for the UDF with the given `name`.
+    ///
+    /// Like [`BuiltinName::try_from`], the comparison ignores the case. However, it does not
+    /// allocate, as it is called for every function in every plan node.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -105,8 +157,14 @@ impl OptimizerRule for SimplifySparqlExpressionsRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> DFResult<Transformed<LogicalPlan>> {
+        // Computing the input schema and preserving the names of the expressions is expensive.
+        // Hence, we first check whether the plan contains an expression that could be rewritten.
+        if !contains_rewrite_candidate(&plan)? {
+            return Ok(Transformed::no(plan));
+        }
+
         let schema = if !plan.inputs().is_empty() {
-            DFSchemaRef::new(merge_schema(&plan.inputs()))
+            DFSchemaRef::new(crate::schema::merge_input_schemas(&plan.inputs()))
         } else if let LogicalPlan::TableScan(_) = &plan {
             // There is special handling in DF for this. We just bail out for now.
             return Ok(Transformed::no(plan));
@@ -119,12 +177,56 @@ impl OptimizerRule for SimplifySparqlExpressionsRule {
         plan.map_expressions(|expr| {
             let name = name_preserver.save(&expr);
             let expr = self.try_rewrite_expression(expr, &schema)?;
-            Ok(Transformed::new_transformed(
-                name.restore(expr.data),
-                expr.transformed,
-            ))
+            let data = if expr.transformed {
+                name.restore(expr.data)
+            } else {
+                expr.data
+            };
+            Ok(Transformed::new_transformed(data, expr.transformed))
         })
     }
+}
+
+/// Returns whether any expression of `plan` (excluding its inputs) contains a function call that
+/// may be rewritten by [`SimplifySparqlExpressionsRule`].
+fn contains_rewrite_candidate(plan: &LogicalPlan) -> DFResult<bool> {
+    let mut found = false;
+    plan.apply_expressions(|expr| {
+        found = expr.exists(|expr| {
+            Ok(match expr {
+                Expr::ScalarFunction(scalar_function) => {
+                    match RewriteCandidate::from_name(scalar_function.func.name()) {
+                        Some(RewriteCandidate::EffectiveBooleanValue) => matches!(
+                            scalar_function.args.first(),
+                            Some(Expr::ScalarFunction(inner))
+                                if inner.func.name().eq_ignore_ascii_case("BOOLEAN_AS_TERM")
+                        ),
+                        Some(RewriteCandidate::Equal) => {
+                            scalar_function.args.len() == 2
+                                && (matches!(
+                                    unwrap_encoding_changes(&scalar_function.args[0]),
+                                    Expr::Literal(_, _)
+                                ) || matches!(
+                                    unwrap_encoding_changes(&scalar_function.args[1]),
+                                    Expr::Literal(_, _)
+                                ))
+                        }
+                        Some(
+                            RewriteCandidate::IsCompatible | RewriteCandidate::DecodeTerm,
+                        ) => true,
+                        None => false,
+                    }
+                }
+                _ => false,
+            })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
 }
 
 /// Replacing `IS_COMPATIBLE` with `=` is a crucial transformation for our queries as DataFusion's
@@ -188,16 +290,16 @@ fn try_replace_equality_with_same_term(
     };
 
     let other_expression = unwrap_encoding_changes(other_expression);
-    let field = other_expression.to_field(schema)?.1;
+    let data_type = expr_data_type(other_expression, schema)?;
     let encoding = encodings
-        .try_get_encoding_name(field.data_type())
+        .try_get_encoding_name(&data_type)
         .ok_or_else(|| plan_datafusion_err!("Expected comparison with RDF terms"))?;
 
     if encoding == EncodingName::TypedFamily || encoding == EncodingName::ObjectId {
         return Ok(Transformed::no(Expr::ScalarFunction(scalar_function)));
     }
 
-    replace_equality_with_same_term(encodings, registry, schema, term, other_expression)
+    replace_equality_with_same_term(encodings, registry, encoding, term, other_expression)
 }
 
 /// Execute the replacement for [try_replace_equality_with_same_term] when all preconditions are
@@ -206,13 +308,10 @@ fn try_replace_equality_with_same_term(
 fn replace_equality_with_same_term(
     encodings: &RdfFusionEncodings,
     registry: &dyn RdfFusionFunctionRegistry,
-    schema: &DFSchema,
+    encoding_name: EncodingName,
     term: Term,
     other_expression: &Expr,
 ) -> DFResult<Transformed<Expr>> {
-    let encoding_name = encodings
-        .try_get_encoding_name(other_expression.to_field(schema)?.1.data_type())
-        .unwrap();
     let scalar = match encoding_name {
         EncodingName::PlainTerm => encodings
             .plain_term()
@@ -241,28 +340,22 @@ fn replace_equality_with_same_term(
 fn try_replace_boolean_round_trip(
     scalar_function: ScalarFunction,
 ) -> DFResult<Transformed<Expr>> {
-    let (inner_built_in, args) = match &scalar_function.args[0] {
-        Expr::ScalarFunction(inner_function) => {
-            let built_in = BuiltinName::try_from(inner_function.func.name());
-            let Ok(built_in) = built_in else {
-                return Ok(Transformed::no(Expr::ScalarFunction(scalar_function)));
-            };
-            (built_in, &inner_function.args)
-        }
-        _ => return Ok(Transformed::no(Expr::ScalarFunction(scalar_function))),
+    let Expr::ScalarFunction(inner_function) = &scalar_function.args[0] else {
+        return Ok(Transformed::no(Expr::ScalarFunction(scalar_function)));
     };
-
-    match inner_built_in {
-        BuiltinName::NativeBooleanAsTerm => {
-            assert_eq!(
-                args.len(),
-                1,
-                "Unexpected number of args for BOOLEAN_AS_TERM"
-            );
-            Ok(Transformed::yes(args[0].clone()))
-        }
-        _ => Ok(Transformed::no(Expr::ScalarFunction(scalar_function))),
+    if !inner_function
+        .func
+        .name()
+        .eq_ignore_ascii_case("BOOLEAN_AS_TERM")
+    {
+        return Ok(Transformed::no(Expr::ScalarFunction(scalar_function)));
     }
+    assert_eq!(
+        inner_function.args.len(),
+        1,
+        "Unexpected number of args for BOOLEAN_AS_TERM"
+    );
+    Ok(Transformed::yes(inner_function.args[0].clone()))
 }
 
 #[cfg(test)]
@@ -274,7 +367,7 @@ mod tests {
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan, LogicalPlanBuilder, col};
     use datafusion::optimizer::OptimizerContext;
     use insta::assert_snapshot;
-    use rdf_fusion_common::{BlankNodeRef, Literal, NamedNodeRef, TermRef, VariableRef};
+    use rdf_fusion_common::{BlankNodeRef, Literal, NamedNodeRef, TermRef};
     use rdf_fusion_encoding::plain_term::PLAIN_TERM_ENCODING;
     use rdf_fusion_encoding::string::STRING_ENCODING;
     use rdf_fusion_encoding::typed_family::TypedFamilyEncoding;
@@ -284,6 +377,22 @@ mod tests {
     use rdf_fusion_extensions::RdfFusionContextView;
     use rdf_fusion_extensions::functions::FunctionName;
     use rdf_fusion_functions::registry::DefaultRdfFusionFunctionRegistry;
+
+    #[test]
+    fn test_rewrite_candidate_names_match_builtins() {
+        for candidate in RewriteCandidate::ALL {
+            assert_eq!(candidate.builtin().to_string(), candidate.name());
+            assert_eq!(
+                BuiltinName::try_from(candidate.name()).ok(),
+                Some(candidate.builtin())
+            );
+            assert_eq!(
+                RewriteCandidate::from_name(&candidate.name().to_ascii_lowercase()),
+                Some(candidate)
+            );
+        }
+        assert_eq!(RewriteCandidate::from_name("ENC_TF"), None);
+    }
 
     #[test]
     fn test_is_compatible_rewrite_when_not_nullable() {
@@ -351,12 +460,16 @@ mod tests {
     fn test_boolean_round_trip_rewrite() -> DFResult<()> {
         let context = create_context();
         let schema = make_schema(EncodingName::PlainTerm, false, true);
-        let expr = RdfFusionExprBuilderContext::new(&context, &schema)
+        let not_expr = RdfFusionExprBuilderContext::new(&context, &schema)
             .try_create_builder(col("column1"))?
             .not()?
-            .build_effective_boolean_value()?;
+            .build()?;
+        let ebv_udf = context
+            .functions()
+            .udf(&FunctionName::Builtin(BuiltinName::EffectiveBooleanValue))?;
+        let expr = ebv_udf.call(vec![not_expr]);
 
-        // Ensure the builder is not optimizing
+        // Ensure the unsimplified expression exercises the optimizer rule directly.
         assert_eq!(
             expr.to_string(),
             "EBV(BOOLEAN_AS_TERM(NOT EBV(ENC_TF(column1))))"
@@ -373,17 +486,24 @@ mod tests {
     fn run_literal_equality_test(term: TermRef<'_>) -> Transformed<LogicalPlan> {
         let context = create_context();
         let schema = make_schema(EncodingName::PlainTerm, false, false);
-        let builder_context = RdfFusionExprBuilderContext::new(&context, &schema);
-
-        let literal = builder_context.literal(term).unwrap().build().unwrap();
-
-        let expression = builder_context
-            .variable(VariableRef::new_unchecked("column1"))
-            .unwrap()
-            .equal(literal)
-            .unwrap()
-            .build()
+        let enc_tf = context
+            .functions()
+            .udf(&FunctionName::Builtin(BuiltinName::WithTypedFamilyEncoding))
             .unwrap();
+        let eq_udf = context
+            .functions()
+            .udf(&FunctionName::Builtin(BuiltinName::Equal))
+            .unwrap();
+        let pt_scalar = context
+            .encodings()
+            .plain_term()
+            .encode_term(Ok(term))
+            .unwrap()
+            .into_scalar_value();
+        let expression = eq_udf.call(vec![
+            enc_tf.call(vec![col("column1")]),
+            enc_tf.call(vec![lit(pt_scalar)]),
+        ]);
 
         execute_test_for_expr(&schema, expression)
     }

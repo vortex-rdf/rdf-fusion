@@ -30,11 +30,19 @@ pub fn iri_udf(
     Ok(ScalarUDF::new_from_impl(IriSparqlUDF::new(encodings)))
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct IriSparqlUDF {
     encodings: RdfFusionEncodings,
     name: String,
     signature: Signature,
+}
+
+// The signature is derived from the other fields and expensive to hash.
+impl std::hash::Hash for IriSparqlUDF {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.encodings.hash(state);
+        self.name.hash(state);
+    }
 }
 
 impl Debug for IriSparqlUDF {
@@ -108,8 +116,9 @@ impl ScalarUDFImpl for IriSparqlUDF {
                         [DowncastTypedFamilyArray::String(i_arr)] => {
                             iri_string_impl(tf_encoding, i_arr, None)
                         }
-                        // Unary Iri (If the argument is an IRI, it is returned)
-                        [DowncastTypedFamilyArray::Iri(i_arr)] => {
+                        // Unary or Binary Iri (If the argument is an IRI, it is returned)
+                        [DowncastTypedFamilyArray::Iri(i_arr)]
+                        | [DowncastTypedFamilyArray::Iri(i_arr), _] => {
                             tf_encoding.create_array_from_family(i_arr.clone())
                         }
                         _ => tf_encoding.create_null_array(family_len),
