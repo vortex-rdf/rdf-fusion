@@ -30,10 +30,9 @@
 //! - the dynamic filters of hash joins, as keeps on the join columns (sets, or ranges), at the
 //!   first poll; a range that holds all codes of its column is skipped;
 //! - a `LIMIT`, as a window over the view, when no repeated variable needs a check;
-//! - partitioning: contiguous pieces of the view, in the view's order.
-//!
-//! Scans declare the order of the view on `Int64` id columns. Set
-//! `RDF_FUSION_VORTEX_DECLARE_ORDER=0` to declare no order at all.
+//! - partitioning: contiguous pieces of the view, in the view's order;
+//! - runtime base-table switch: when an index-served scan receives a selective subject dynamic
+//!   filter that its index order cannot bisect, it switches to the subject-sorted base table.
 //!
 //! # Partitions
 //!
@@ -45,7 +44,6 @@ mod convert;
 mod dictionary;
 mod dynamic_filters;
 mod error;
-mod ordering;
 mod pattern;
 mod scan;
 mod snapshot;

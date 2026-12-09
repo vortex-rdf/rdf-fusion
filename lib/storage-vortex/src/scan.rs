@@ -1,25 +1,25 @@
 //! The scan leaf: a matched vortex-rdf view streamed as `Int64` id columns.
 
-use crate::VortexStorageError;
 use crate::convert::{codes_to_ids, equality_mask, graph_codes_to_ids};
-use crate::dynamic_filters::{contains_dynamic_filter, keeps_from_dynamic_filters};
-use crate::ordering::{declare_order_enabled, declared_ordering};
+use crate::dynamic_filters::{
+    contains_dynamic_filter, hash_lookup_filters, keeps_from_dynamic_filters,
+};
 use crate::pattern::ResolvedPattern;
 use crate::statistics::{
     limit_statistics, partition_count, partition_share, scan_statistics,
 };
+use crate::{VortexObjectIdDictionary, VortexStorageError};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::cast::as_boolean_array;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result as DFResult, Statistics, exec_err, internal_err};
+use datafusion::common::{Result as DFResult, Statistics, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr,
-};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, SchedulingType, apply_expression_roots,
@@ -64,6 +64,20 @@ const KEEP_RANGE_CODES: &str = "keep_range_codes";
 const KEEPS_SKIPPED: &str = "keeps_skipped";
 /// The metric counting the windows of the first poll (one at most).
 const WINDOW_APPLIED: &str = "window_applied";
+/// The metric that is one when the first poll switched from an index's view to the base.
+const SWITCHED_TO_BASE: &str = "switched_to_base";
+
+/// The factor by which reading the base must read fewer rows than the planned view to switch.
+const SWITCH_FACTOR: usize = 4;
+
+/// What a scan served by an index needs to switch to the base at its first poll.
+#[derive(Clone)]
+pub(crate) struct SwitchTarget {
+    /// The whole store, sorted by subject.
+    pub base: VortexRdfStore,
+    /// Encodes the pattern's constants into keeps on the base.
+    pub dictionary: Arc<VortexObjectIdDictionary>,
+}
 
 /// How a scan reads its view.
 #[derive(Clone, Copy, Debug)]
@@ -92,10 +106,10 @@ pub(crate) struct ScanOptions {
 ///   are dropped;
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
-/// When the view's order is known, every partition declares it (see `declared_ordering`); an
-/// index's order (`Posg`, `Ospg`) only for a file-backed view.
-/// The dynamic filters only narrow the scan: they are never evaluated, so the scan answers
-/// `PushedDown::No` for them.
+/// Scans declare no output ordering, allowing the first poll to switch an index-served scan to
+/// the subject-sorted base table when a dynamic filter selectively narrows the subject column.
+/// The dynamic filters narrow the scan via keeps, and any residual `hash_lookup` predicates are
+/// evaluated per batch; the scan still answers `PushedDown::No` so the join checks exact equality.
 #[derive(Clone)]
 pub struct VortexQuadScanExec {
     /// The scanned pattern, as displayed.
@@ -113,16 +127,16 @@ pub struct VortexQuadScanExec {
     /// The view's statistics, taken at planning.
     view_statistics: ViewStatistics,
     statistics: Arc<Statistics>,
-    /// The order of the rows of every partition.
-    ordering: Option<LexOrdering>,
     /// The most rows the scan's consumer needs (a pushed-down `LIMIT`).
     fetch: Option<usize>,
     /// The number of partitions, at least one.
     partitions: usize,
     /// The dynamic filters pushed into the scan, read at the first poll.
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// The view's partitions, cut by the first poll of any partition.
-    first_poll: Arc<OnceCell<Arc<[VortexRdfStore]>>>,
+    /// The base store to switch to when an index serves the view and a subject keep is selective.
+    switch: Option<SwitchTarget>,
+    /// The view's partitions and residual batch filters, prepared by the first poll of any partition.
+    first_poll: Arc<OnceCell<Arc<PreparedScan>>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -153,20 +167,12 @@ impl VortexQuadScanExec {
             &schema,
             &resolved.outputs,
         ));
-        // The order is declared now, but the keeps run at the first poll. A keep may read an
-        // in-memory view an index serves in base order (see `ensure_order`): that still holds
-        // `Spog`, but not the index's order, which is only declared for a file-backed view.
-        let order = view_statistics
-            .sort_order
-            .filter(|order| *order == SortOrder::Spog || view_statistics.file_backed);
-        let ordering =
-            declared_ordering(order, &resolved, &schema, declare_order_enabled());
         let partitions = partition_count(
             options.target_partitions,
             view_statistics.rows.upper_bound,
             options.min_rows_per_partition,
         );
-        let properties = plan_properties(&schema, ordering.as_ref(), partitions);
+        let properties = plan_properties(&schema, partitions);
         // Without a default-graph row there is nothing to make NULL, so no mask is built.
         let default_graph =
             default_graph.filter(|&code| resolved.may_match_default_graph(code));
@@ -180,14 +186,22 @@ impl VortexQuadScanExec {
             dictionary_id,
             view_statistics,
             statistics,
-            ordering,
             fetch: None,
             partitions,
             dynamic_filters: Vec::new(),
+            switch: None,
             first_poll: Arc::new(OnceCell::new()),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Enables switching to `target` at the first poll when an index serves this scan's view.
+    pub(crate) fn with_switch(mut self, target: SwitchTarget) -> Self {
+        if self.view_statistics.served_component.is_some() {
+            self.switch = Some(target);
+        }
+        self
     }
 
     /// The index component of the store that serves the view, or `None` for the base.
@@ -200,11 +214,7 @@ impl VortexQuadScanExec {
         let partitions = partitions.max(1);
         Self {
             partitions,
-            properties: Arc::new(plan_properties(
-                &self.schema,
-                self.ordering.as_ref(),
-                partitions,
-            )),
+            properties: Arc::new(plan_properties(&self.schema, partitions)),
             ..self.unpolled()
         }
     }
@@ -257,33 +267,26 @@ impl VortexQuadScanExec {
             // partitions stop after `fetch` rows instead.
             window: self.fetch.filter(|_| self.resolved.equalities.is_empty()),
             partitions: NonZeroUsize::new(self.partitions).unwrap_or(NonZeroUsize::MIN),
-            declared_from: self.ordering.as_ref().and(self.view_statistics.sort_order),
             keeps_applied: counter(KEEPS_APPLIED),
             keep_set_codes: counter(KEEP_SET_CODES),
             keep_range_codes: counter(KEEP_RANGE_CODES),
             keeps_skipped: counter(KEEPS_SKIPPED),
             window_applied: counter(WINDOW_APPLIED),
+            switched_to_base: counter(SWITCHED_TO_BASE),
             vortex_wait,
             code_bounds: self.view_statistics.code_bounds,
+            switch: self.switch.clone(),
+            resolved: Arc::clone(&self.resolved),
+            planned_order: self.view_statistics.sort_order,
+            planned_rows: self.view_statistics.rows.upper_bound,
         }
     }
 }
 
-/// The properties of a scan of `schema` in `partitions` partitions, each in `ordering`.
-fn plan_properties(
-    schema: &SchemaRef,
-    ordering: Option<&LexOrdering>,
-    partitions: usize,
-) -> PlanProperties {
-    let equivalences = match ordering {
-        Some(ordering) => EquivalenceProperties::new_with_orderings(
-            Arc::clone(schema),
-            [ordering.clone()],
-        ),
-        None => EquivalenceProperties::new(Arc::clone(schema)),
-    };
+/// The properties of a scan of `schema` in `partitions` partitions.
+fn plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
     PlanProperties::new(
-        equivalences,
+        EquivalenceProperties::new(Arc::clone(schema)),
         Partitioning::UnknownPartitioning(partitions),
         EmissionType::Incremental,
         Boundedness::Bounded,
@@ -301,25 +304,37 @@ struct FirstPoll {
     /// The rows to take from the start of the view, if any.
     window: Option<usize>,
     partitions: NonZeroUsize,
-    /// The view's order at planning, when the scan declared an ordering from it.
-    declared_from: Option<SortOrder>,
     keeps_applied: Count,
     keep_set_codes: Count,
     keep_range_codes: Count,
     keeps_skipped: Count,
     window_applied: Count,
+    switched_to_base: Count,
     vortex_wait: Time,
     /// The view's code bounds at planning, per quad column.
     code_bounds: [Option<(TermCode, TermCode)>; 4],
+    switch: Option<SwitchTarget>,
+    resolved: Arc<ResolvedPattern>,
+    /// The planned view's order and row upper bound.
+    planned_order: Option<SortOrder>,
+    planned_rows: usize,
+}
+
+/// Shared result of the first poll: the narrowed partitions and any residual batch filters.
+struct PreparedScan {
+    parts: Arc<[VortexRdfStore]>,
+    residual_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 impl FirstPoll {
-    /// The view, narrowed and cut into at most `partitions` pieces.
-    async fn run(self) -> DFResult<Arc<[VortexRdfStore]>> {
+    /// The view, narrowed and cut into at most `partitions` pieces, together with any residual
+    /// `hash_lookup` filters to evaluate per batch.
+    async fn run(self) -> DFResult<Arc<PreparedScan>> {
         // In column order, the graph's last: a keep on the subject, which a store sorted by
         // subject locates without a read, narrows first.
         let mut keeps = keeps_from_dynamic_filters(&self.dynamic_filters, &self.columns)?;
-        keeps.extend(self.graph_keep.map(|keep| (QuadColumn::G, keep)));
+        keeps.extend(self.graph_keep.clone().map(|keep| (QuadColumn::G, keep)));
+        let residual_filters = hash_lookup_filters(&self.dynamic_filters)?;
 
         // A range that covers all the codes of its column admits every row: reading the column
         // to apply it would prune nothing. Skipping a keep is always safe, as keeps only prune.
@@ -329,7 +344,6 @@ impl FirstPoll {
         });
         self.keeps_skipped.add(before - keeps.len());
 
-        let mut view = self.view;
         if !keeps.is_empty() {
             self.keeps_applied.add(keeps.len());
             self.keep_set_codes.add(
@@ -350,17 +364,119 @@ impl FirstPoll {
                     })
                     .fold(0, usize::saturating_add),
             );
-            view = waited(&self.vortex_wait, view.keep_many(&keeps)).await?;
         }
-        if let Some(limit) = self.window {
+
+        let mut view = if let Some(switched) = self.try_switch(&keeps).await? {
+            self.switched_to_base.add(1);
+            switched
+        } else if !keeps.is_empty() {
+            waited(&self.vortex_wait, self.view.keep_many(&keeps)).await?
+        } else {
+            self.view
+        };
+        // Only window the view when no per-batch residual check can drop rows before `fetch`.
+        if residual_filters.is_empty()
+            && let Some(limit) = self.window
+        {
             self.window_applied.add(1);
             view = waited(&self.vortex_wait, view.window(0, limit)).await?;
         }
         let parts = waited(&self.vortex_wait, view.partitions(self.partitions)).await?;
-        if let Some(order) = self.declared_from {
-            ensure_order(&parts, order)?;
+        Ok(Arc::new(PreparedScan {
+            parts: parts.into(),
+            residual_filters,
+        }))
+    }
+
+    /// The subject-sorted base table narrowed to the pattern constants and dynamic keeps, when
+    /// a subject keep makes reading the base clearly cheaper than scanning the planned index view.
+    async fn try_switch(
+        &self,
+        keeps: &[(QuadColumn, Keep)],
+    ) -> DFResult<Option<VortexRdfStore>> {
+        let Some(target) = &self.switch else {
+            return Ok(None);
+        };
+        if self.resolved.is_bound(QuadColumn::S) || self.locates_subject() {
+            return Ok(None);
         }
-        Ok(parts.into())
+        let Some((_, subject_keep)) =
+            keeps.iter().find(|(column, _)| *column == QuadColumn::S)
+        else {
+            return Ok(None);
+        };
+        let located = waited(
+            &self.vortex_wait,
+            target.base.keep(QuadColumn::S, subject_keep),
+        )
+        .await?;
+        let rows = located
+            .view_statistics()
+            .map_err(vortex_error)?
+            .rows
+            .upper_bound;
+        if rows == 0 {
+            return Ok(Some(located));
+        }
+        if rows.saturating_mul(SWITCH_FACTOR) > self.planned_rows {
+            return Ok(None);
+        }
+
+        let base_bounds = target
+            .base
+            .view_statistics()
+            .map_err(vortex_error)?
+            .code_bounds;
+        let dictionary = &target.dictionary;
+        let mut base_keeps: Vec<(QuadColumn, Keep)> = Vec::new();
+        let resolved = &self.resolved;
+        if let Some(predicate) = &resolved.predicate {
+            let Some(code) = dictionary.encode_term(predicate.into()).await? else {
+                return Ok(None);
+            };
+            base_keeps.push((QuadColumn::P, Keep::set([code])));
+        }
+        if let Some(object) = &resolved.object {
+            let Some(code) = dictionary.encode_term(object.as_ref()).await? else {
+                return Ok(None);
+            };
+            base_keeps.push((QuadColumn::O, Keep::set([code])));
+        }
+        if let Some(graph) = &resolved.graph {
+            let Some(code) = dictionary.encode_graph(graph.as_ref()).await? else {
+                return Ok(None);
+            };
+            // Skip the graph keep when every quad in the base store already belongs to `graph`.
+            if base_bounds[QuadColumn::G as usize] != Some((code, code)) {
+                base_keeps.push((QuadColumn::G, Keep::set([code])));
+            }
+        }
+        base_keeps.extend(
+            keeps
+                .iter()
+                .filter(|(column, _)| *column != QuadColumn::S)
+                .cloned(),
+        );
+        if base_keeps.is_empty() {
+            return Ok(Some(located));
+        }
+        let view = waited(&self.vortex_wait, located.keep_many(&base_keeps)).await?;
+        Ok(Some(view))
+    }
+
+    /// Whether the planned view's sort order puts `S` right after the bound columns, so the
+    /// index already locates a subject keep by bisection.
+    fn locates_subject(&self) -> bool {
+        use QuadColumn::{G, O, P, S};
+        let columns = match self.planned_order {
+            Some(SortOrder::Spog) | None => return true,
+            Some(SortOrder::Posg) => [P, O, S, G],
+            Some(SortOrder::Ospg) => [O, S, P, G],
+        };
+        columns
+            .into_iter()
+            .find(|column| !self.resolved.is_bound(*column))
+            == Some(S)
     }
 }
 
@@ -370,27 +486,6 @@ fn covers_bounds(keep: &Keep, bounds: Option<(TermCode, TermCode)>) -> bool {
         (Keep::Range(lo, hi), Some((min, max))) => lo <= &min && &max < hi,
         _ => false,
     }
-}
-
-/// Fails unless every part of more than one row still reads in `order`, which the scan declared
-/// its ordering from at planning.
-///
-/// Keeps, windows and partitions keep a view's order, but for one case vortex-rdf documents: an
-/// in-memory view an index serves, whose kept column neither the base's code cache nor the
-/// index's probes read, is kept in base order. Its rows must not be emitted as ordered. As the
-/// scan declares no index order for an in-memory view, this is a safety net.
-fn ensure_order(parts: &[VortexRdfStore], order: SortOrder) -> DFResult<()> {
-    for part in parts {
-        let statistics = part.view_statistics().map_err(vortex_error)?;
-        if statistics.rows.upper_bound > 1 && statistics.sort_order != Some(order) {
-            return exec_err!(
-                "VortexQuadScanExec declared its rows in {order:?} order, but vortex-rdf reads \
-                 them in {:?} order; set RDF_FUSION_VORTEX_DECLARE_ORDER=0 to declare no order",
-                statistics.sort_order
-            );
-        }
-    }
-    Ok(())
 }
 
 /// The output of `future`, adding the time until it is there to `wait`.
@@ -413,7 +508,6 @@ impl Debug for VortexQuadScanExec {
             .field("default_graph", &self.default_graph)
             .field("options", &self.options)
             .field("view_statistics", &self.view_statistics)
-            .field("ordering", &self.ordering)
             .field("fetch", &self.fetch)
             .field("partitions", &self.partitions)
             .field("dynamic_filters", &self.dynamic_filters)
@@ -443,9 +537,6 @@ impl DisplayAs for VortexQuadScanExec {
                 if let Some(fetch) = self.fetch {
                     write!(f, ", fetch={fetch}")?;
                 }
-                if let Some(ordering) = &self.ordering {
-                    write!(f, ", order=[{ordering}]")?;
-                }
                 if !self.dynamic_filters.is_empty() {
                     write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?;
                 }
@@ -463,9 +554,6 @@ impl DisplayAs for VortexQuadScanExec {
                 writeln!(f, "partitions={}", self.partitions)?;
                 if let Some(fetch) = self.fetch {
                     writeln!(f, "fetch={fetch}")?;
-                }
-                if let Some(ordering) = &self.ordering {
-                    writeln!(f, "order=[{ordering}]")?;
                 }
                 if !self.dynamic_filters.is_empty() {
                     writeln!(f, "dynamic_filters={}", self.dynamic_filters.len())?;
@@ -558,8 +646,10 @@ impl ExecutionPlan for VortexQuadScanExec {
 
         // Nothing is read before the first poll, which every partition waits for.
         let batches = futures::stream::once(async move {
-            let parts = shared_parts.get_or_try_init(|| first_poll.run()).await?;
-            let chunks = match parts.get(partition) {
+            let prepared = shared_parts
+                .get_or_try_init(|| Box::pin(first_poll.run()))
+                .await?;
+            let chunks = match prepared.parts.get(partition) {
                 // The view was cut into fewer pieces.
                 None => futures::stream::empty().left_stream(),
                 Some(part) => {
@@ -569,10 +659,10 @@ impl ExecutionPlan for VortexQuadScanExec {
                     timed(chunks, vortex_wait).right_stream()
                 }
             };
-            Ok::<_, DataFusionError>(
-                chunks
-                    .map(move |chunk| chunk_batches.batch(chunk.map_err(vortex_error)?)),
-            )
+            let residual_filters = prepared.residual_filters.clone();
+            Ok::<_, DataFusionError>(chunks.map(move |chunk| {
+                chunk_batches.batch(chunk.map_err(vortex_error)?, &residual_filters)
+            }))
         })
         .try_flatten()
         .try_filter(|batch| futures::future::ready(batch.num_rows() > 0));
@@ -685,8 +775,12 @@ impl ChunkBatches {
         }
     }
 
-    /// The batch of `chunk`, which holds one buffer per read column.
-    fn batch(&self, chunk: Vec<Buffer<TermCode>>) -> DFResult<RecordBatch> {
+    /// The batch of `chunk`, which holds one buffer per read column, filtered by `residual_filters`.
+    fn batch(
+        &self,
+        chunk: Vec<Buffer<TermCode>>,
+        residual_filters: &[Arc<dyn PhysicalExpr>],
+    ) -> DFResult<RecordBatch> {
         let rows = chunk.first().map_or(0, Buffer::len);
         self.rows_read.add(rows);
         let _timer = self.elapsed_compute.timer();
@@ -708,16 +802,32 @@ impl ChunkBatches {
             .collect();
         // The row count is needed when no column is emitted (e.g., for `COUNT(*)`).
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        let batch = RecordBatch::try_new_with_options(
+        let mut batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
             columns,
             &options,
         )?;
-        Ok(match mask {
-            None => batch,
-            Some(mask) => filter_record_batch(&batch, &BooleanArray::new(mask, None))?,
-        })
+        if let Some(mask) = mask {
+            batch = filter_record_batch(&batch, &BooleanArray::new(mask, None))?;
+        }
+        filter_batch(batch, residual_filters)
     }
+}
+
+/// Evaluates `filters` on `batch` in order, returning only rows for which every filter is true.
+fn filter_batch(
+    mut batch: RecordBatch,
+    filters: &[Arc<dyn PhysicalExpr>],
+) -> DFResult<RecordBatch> {
+    for filter in filters {
+        if batch.num_rows() == 0 {
+            break;
+        }
+        let mask = filter.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let mask = as_boolean_array(&mask)?;
+        batch = filter_record_batch(&batch, mask)?;
+    }
+    Ok(batch)
 }
 
 /// `chunks`, adding to `wait` the time from asking for each chunk until it is there.
@@ -767,13 +877,11 @@ fn vortex_error(error: VortexRdfError) -> DataFusionError {
 #[cfg(test)]
 mod tests {
     use super::VortexQuadScanExec;
-    use crate::ordering::{declare_order_enabled, declared_ordering};
     use crate::test_util::{
-        FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, partition_batches,
-        quad_pattern,
+        FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, quad_pattern,
     };
-    use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion::arrow::array::{Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::stats::Precision;
     use datafusion::config::ConfigOptions;
     use datafusion::execution::TaskContext;
@@ -942,21 +1050,6 @@ mod tests {
             .expect("metrics")
             .sum_by_name(name)
             .map(|value| value.as_usize())
-    }
-
-    /// Per row of `batches`, its ids in `columns`.
-    fn ids(batches: &[RecordBatch], columns: &[usize]) -> Vec<Vec<i64>> {
-        let mut rows = Vec::new();
-        for batch in batches {
-            let ids: Vec<_> = columns
-                .iter()
-                .map(|&column| batch.column(column).as_primitive::<Int64Type>())
-                .collect();
-            for row in 0..batch.num_rows() {
-                rows.push(ids.iter().map(|ids| ids.value(row)).collect());
-            }
-        }
-        rows
     }
 
     #[tokio::test]
@@ -1387,51 +1480,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declared_order_holds_in_every_partition() {
-        let fixture = generated().await;
-        let mut declared = 0;
-        for pattern in [
-            default_graph("?s", "?p", "?o"),
-            default_graph("?s", "<http://ex/p1>", "?o"),
-        ] {
-            let plan = partitioned(&fixture.scan(&pattern, None).await, 4);
-            if let Some(ordering) = plan.properties().output_ordering() {
-                declared += 1;
-                let columns: Vec<usize> = ordering
-                    .iter()
-                    .map(|sort| {
-                        sort.expr
-                            .downcast_ref::<Column>()
-                            .expect("ordered by a column")
-                            .index()
-                    })
-                    .collect();
-                let mut rows = 0;
-                for partition in 0..4 {
-                    let ids = ids(&partition_batches(&plan, partition).await, &columns);
-                    assert!(
-                        ids.is_sorted(),
-                        "{pattern:?}: partition {partition} is not sorted by [{ordering}]"
-                    );
-                    rows += ids.len();
-                }
-                assert!(rows > 0, "{pattern:?}");
-            }
-            let scan = scan_of(&plan);
-            assert_eq!(
-                declared_ordering(
-                    scan.view_statistics.sort_order,
-                    &scan.resolved,
-                    &scan.schema,
-                    false
-                ),
-                None
-            );
-        }
-        assert_eq!(declared, if declare_order_enabled() { 2 } else { 0 });
-    }
-
-    #[tokio::test]
     async fn explain_lists_the_pushdowns() {
         let fixture = Fixture::new(FixtureStore::Resident).await;
         let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
@@ -1444,9 +1492,7 @@ mod tests {
         for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
             assert!(line.contains(expected), "{expected}: {line}");
         }
-        if declare_order_enabled() {
-            assert!(line.contains("order=["), "{line}");
-        }
+        assert!(plan.properties().output_ordering().is_none());
     }
 
     #[tokio::test]
@@ -1464,62 +1510,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_orders_are_declared_only_for_file_backed_views() {
-        let fixture = Fixture::from_nquads(
-            &generated_nquads(10_000),
-            FixtureStore::Resident,
-            vec![IndexType::SecondaryByCopy],
-        )
-        .await;
-        let mut index_ordered = 0;
-        for active_graph in [ActiveGraph::DefaultGraph, ActiveGraph::AllGraphs] {
-            let scanned = pattern(active_graph, None, "?s", "<http://ex/p1>", "?o");
-            let plan = fixture.scan(&scanned, None).await;
-            let statistics = &scan_of(&plan).view_statistics;
-            assert!(!statistics.file_backed, "{scanned:?}");
-            let declared = plan.properties().output_ordering().is_some();
-            match statistics.sort_order {
-                // A keep may read an in-memory view an index serves in base order.
-                Some(SortOrder::Posg | SortOrder::Ospg) => {
-                    index_ordered += 1;
-                    assert!(!declared, "{scanned:?}");
-                }
-                // A keep that falls back to base order still holds `Spog`.
-                Some(SortOrder::Spog) => {
-                    assert_eq!(declared, declare_order_enabled(), "{scanned:?}");
-                }
-                None => assert!(!declared, "{scanned:?}"),
-            }
-        }
-        // Over all graphs, `index:posg` serves the pattern in memory too.
-        assert!(index_ordered > 0, "no in-memory view in an index's order");
-    }
-
-    #[tokio::test]
-    async fn order_drift_fails_the_scan() {
-        if !declare_order_enabled() {
-            return;
-        }
+    async fn switches_index_served_scan_to_base_on_selective_subject_keep() {
         let fixture = generated().await;
         let plan = fixture
             .scan(&default_graph("?s", "<http://ex/p1>", "?o"), None)
             .await;
-        let scan = scan_of(&plan);
-        assert_eq!(scan.view_statistics.sort_order, Some(SortOrder::Posg));
-        assert!(scan.ordering.is_some());
-        // As if the first poll's view read in another order than the one planned (e.g., a keep
-        // of an in-memory served view that falls back to base order).
-        let mut drifted = scan.with_partitions(2);
-        drifted.view_statistics.sort_order = Some(SortOrder::Spog);
-        let drifted: Arc<dyn ExecutionPlan> = Arc::new(drifted);
-        let error = collect(drifted, Arc::new(TaskContext::default()))
-            .await
-            .expect_err("rows out of the declared order are never emitted");
-        assert!(
-            error
-                .to_string()
-                .contains("RDF_FUSION_VORTEX_DECLARE_ORDER"),
-            "{error}"
+        assert_eq!(
+            scan_of(&plan).view_statistics.sort_order,
+            Some(SortOrder::Posg)
         );
+        let s1 = fixture.code("<http://ex/s1>").await as i64;
+        let s301 = fixture.code("<http://ex/s301>").await as i64;
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let filter = in_list(
+            Arc::clone(&subject),
+            vec![lit(s1), lit(s301)],
+            &false,
+            &plan.schema(),
+        )
+        .unwrap();
+        let narrowed = pushed(&plan, vec![dynamic(vec![subject], filter)]);
+        let rows = fixture.rows(Arc::clone(&narrowed)).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(metric(&narrowed, "switched_to_base"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn hash_lookup_dynamic_filter_drops_rows_inside_scan_and_honors_fetch() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::common::NullEquality;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+        let fixture = generated().await;
+        let probe = fixture
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+
+        // Three sparse subjects: their min..max range spans hundreds of rows, while only 3 match.
+        let mut wanted = Vec::new();
+        for i in [0, 300, 900] {
+            wanted.push(fixture.code(&format!("<http://ex/s{i}>")).await as i64);
+        }
+        let build_schema =
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let build_batch = RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![Arc::new(Int64Array::from(wanted.clone()))],
+        )
+        .unwrap();
+        let build =
+            MemorySourceConfig::try_new_exec(&[vec![build_batch]], build_schema, None)
+                .unwrap();
+
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExec::try_new(
+                build,
+                probe,
+                vec![(
+                    Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+                    Arc::new(Column::new("s", 0)) as Arc<dyn PhysicalExpr>,
+                )],
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+
+        // Force DataFusion to push `range AND hash_lookup` instead of an `IN` list.
+        let mut config = ConfigOptions::default();
+        config.optimizer.enable_dynamic_filter_pushdown = true;
+        config
+            .optimizer
+            .hash_join_inlist_pushdown_max_distinct_values = 1;
+
+        let optimized = FilterPushdown::new_post_optimization()
+            .optimize(join, &config)
+            .unwrap();
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(datafusion::prelude::SessionConfig::from(config)),
+        );
+
+        let batches = collect(Arc::clone(&optimized), Arc::clone(&task_ctx))
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 3);
+
+        // The scan itself must have emitted only the 3 matching rows (not the entire min..max span).
+        let join_node = optimized.downcast_ref::<HashJoinExec>().unwrap();
+        let scan_plan = Arc::clone(join_node.right());
+        assert!(
+            metric(&scan_plan, "rows_read").unwrap_or(0) > 3,
+            "expected the min..max range to span more than 3 rows"
+        );
+        assert_eq!(scan_plan.metrics().and_then(|m| m.output_rows()), Some(3));
+
+        // With `fetch = Some(2)` and the already-populated `hash_lookup` filter, the scan must
+        // not apply `view.window(0, 2)` before filtering (which would drop matching rows).
+        let fetched = scan_plan.with_fetch(Some(2)).unwrap();
+        let fetched_batches = collect(Arc::clone(&fetched), task_ctx).await.unwrap();
+        let fetched_rows: usize = fetched_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(fetched_rows, 2);
+        assert_eq!(metric(&fetched, "window_applied"), Some(0));
     }
 }

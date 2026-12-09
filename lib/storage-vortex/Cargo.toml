@@ -12,6 +12,7 @@ description = "Read-only quad storage over vortex-rdf stores for RDF Fusion"
 [dependencies]
 async-trait.workspace = true
 datafusion.workspace = true
+foldhash.workspace = true
 futures.workspace = true
 rdf-fusion-common.workspace = true
 rdf-fusion-encoding.workspace = true

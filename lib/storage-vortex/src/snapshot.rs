@@ -3,7 +3,7 @@
 use crate::VortexObjectIdDictionary;
 use crate::error::VortexStorageError;
 use crate::pattern::{Resolution, resolve_pattern};
-use crate::scan::{ScanOptions, VortexQuadScanExec};
+use crate::scan::{ScanOptions, SwitchTarget, VortexQuadScanExec};
 use crate::statistics::MIN_ROWS_PER_PARTITION;
 use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -148,7 +148,11 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
                 target_partitions: session_state.config().target_partitions(),
                 min_rows_per_partition: self.min_rows_per_partition,
             },
-        )?;
+        )?
+        .with_switch(SwitchTarget {
+            base: self.store.clone(),
+            dictionary: Arc::clone(&self.dictionary),
+        });
         Ok(Arc::new(scan))
     }
 

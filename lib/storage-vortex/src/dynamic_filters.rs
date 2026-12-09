@@ -8,13 +8,15 @@
 //!
 //! Anything that is not understood is ignored, as keeps only need to be necessary conditions.
 
+use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, Literal,
 };
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_plan::joins::HashTableLookupExpr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use vortex_rdf_core::{Keep, QuadColumn, TermCode};
@@ -25,6 +27,67 @@ pub(crate) const KEEP_SET_CAP: usize = 4096;
 /// Returns whether `expr` contains a [`DynamicFilterPhysicalExpr`].
 pub(crate) fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
     !dynamic_filters(expr).is_empty()
+}
+
+/// Extracts the residual join `hash_lookup` predicates from the current values of `filters`.
+///
+/// When a hash join's build side is too large for an `IN` list, DataFusion pushes
+/// `bounds AND hash_lookup` (or, for partitioned joins, a `CASE` whose branches contain
+/// `hash_lookup`). The `bounds` become vortex-rdf range keeps; the `hash_lookup` conjuncts are
+/// returned here so the scan can drop non-matching rows per batch before they reach the join.
+pub(crate) fn hash_lookup_filters(
+    filters: &[Arc<dyn PhysicalExpr>],
+) -> datafusion::common::Result<Vec<Arc<dyn PhysicalExpr>>> {
+    let mut residual = Vec::new();
+    for filter in filters {
+        collect_hash_lookups(filter, &mut residual)?;
+    }
+    Ok(residual)
+}
+
+fn collect_hash_lookups(
+    expr: &Arc<dyn PhysicalExpr>,
+    out: &mut Vec<Arc<dyn PhysicalExpr>>,
+) -> datafusion::common::Result<()> {
+    if let Some(dynamic) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        collect_resolved_hash_lookups(&dynamic.current()?, out);
+        return Ok(());
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        collect_hash_lookups(binary.left(), out)?;
+        collect_hash_lookups(binary.right(), out)?;
+    }
+    Ok(())
+}
+
+fn collect_resolved_hash_lookups(
+    expr: &Arc<dyn PhysicalExpr>,
+    out: &mut Vec<Arc<dyn PhysicalExpr>>,
+) {
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        collect_resolved_hash_lookups(binary.left(), out);
+        collect_resolved_hash_lookups(binary.right(), out);
+        return;
+    }
+    if contains_hash_lookup(expr) {
+        out.push(Arc::clone(expr));
+    }
+}
+
+fn contains_hash_lookup(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if node.is::<HashTableLookupExpr>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
 }
 
 /// Returns the keeps implied by the current values of the dynamic filters inside `filters`.
@@ -226,25 +289,100 @@ fn in_list_constraints(in_list: &InListExpr) -> Option<Constraints> {
     if in_list.negated() {
         return None;
     }
-    let column = in_list.expr().downcast_ref::<Column>()?;
-    let mut values = Vec::new();
-    for value in in_list.list() {
+    if let Some(column) = in_list.expr().downcast_ref::<Column>() {
+        let mut values = Vec::new();
+        for value in in_list.list() {
+            match value.downcast_ref::<Literal>()?.value() {
+                ScalarValue::Int64(Some(value)) => values.push(*value),
+                // A null value never matches.
+                ScalarValue::Int64(None) => {}
+                _ => return None,
+            }
+        }
+        values.sort_unstable();
+        values.dedup();
+        return Some(Constraints::single(
+            column.name(),
+            Constraint {
+                range: None,
+                set: Some(values),
+            },
+        ));
+    }
+
+    let scalar_fn = in_list.expr().downcast_ref::<ScalarFunctionExpr>()?;
+    if scalar_fn.name() != "struct" {
+        return None;
+    }
+    struct_in_list_constraints(scalar_fn.args(), in_list.list())
+}
+
+/// Translates `struct(c0, c1, ...) IN (tuples)` into one sorted value set per column.
+///
+/// This admits a superset of the tuples (the Cartesian product of the per-column sets), which is
+/// safe because the join above still checks exact tuple equality. Tuples containing any null
+/// cannot match an equijoin and are skipped.
+fn struct_in_list_constraints(
+    args: &[Arc<dyn PhysicalExpr>],
+    list: &[Arc<dyn PhysicalExpr>],
+) -> Option<Constraints> {
+    let columns: Vec<Option<&Column>> = args
+        .iter()
+        .map(|arg| arg.downcast_ref::<Column>())
+        .collect();
+    if columns.is_empty() || columns.iter().all(Option::is_none) {
+        return None;
+    }
+
+    let mut per_col: Vec<Option<Vec<i64>>> =
+        columns.iter().map(|col| col.map(|_| Vec::new())).collect();
+
+    for value in list {
         match value.downcast_ref::<Literal>()?.value() {
-            ScalarValue::Int64(Some(value)) => values.push(*value),
-            // A null value never matches.
-            ScalarValue::Int64(None) => {}
+            ScalarValue::Null => {}
+            ScalarValue::Struct(struct_arr) => {
+                if struct_arr.len() != 1 || struct_arr.num_columns() != columns.len() {
+                    return None;
+                }
+                // A tuple with any null field cannot match under equijoin semantics.
+                if struct_arr.is_null(0)
+                    || struct_arr.columns().iter().any(|col| col.is_null(0))
+                {
+                    continue;
+                }
+                for (i, slot) in per_col.iter_mut().enumerate() {
+                    let Some(values) = slot else {
+                        continue;
+                    };
+                    if let Some(arr) =
+                        struct_arr.column(i).as_any().downcast_ref::<Int64Array>()
+                    {
+                        values.push(arr.value(0));
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
             _ => return None,
         }
     }
-    values.sort_unstable();
-    values.dedup();
-    Some(Constraints::single(
-        column.name(),
-        Constraint {
-            range: None,
-            set: Some(values),
-        },
-    ))
+
+    let mut constraints = Constraints::default();
+    for (col, values) in columns.into_iter().zip(per_col) {
+        let (Some(col), Some(mut values)) = (col, values) else {
+            continue;
+        };
+        values.sort_unstable();
+        values.dedup();
+        constraints = constraints.and(Constraints::single(
+            col.name(),
+            Constraint {
+                range: None,
+                set: Some(values),
+            },
+        ));
+    }
+    Some(constraints)
 }
 
 fn is_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
@@ -546,5 +684,61 @@ mod tests {
             vec![]
         );
         assert!(contains_dynamic_filter(&dynamic(lit(true))));
+    }
+
+    #[test]
+    fn struct_in_list_splits_into_per_column_sets_and_skips_null_tuples() {
+        use datafusion::arrow::array::StructArray;
+        use datafusion::arrow::datatypes::Fields;
+        use datafusion::config::ConfigOptions;
+        use datafusion::functions::core::r#struct as struct_udf;
+
+        let fields: Fields = vec![
+            Field::new("c0", DataType::Int64, true),
+            Field::new("c1", DataType::Int64, true),
+        ]
+        .into();
+        let struct_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "struct",
+            struct_udf(),
+            vec![c("subject"), c("object")],
+            Arc::new(Field::new("struct", DataType::Struct(fields.clone()), true)),
+            Arc::new(ConfigOptions::default()),
+        ));
+
+        let tuples = Arc::new(
+            StructArray::try_new(
+                fields,
+                vec![
+                    Arc::new(Int64Array::from(vec![
+                        Some(30),
+                        Some(10),
+                        Some(10),
+                        None,
+                        Some(99),
+                    ])),
+                    Arc::new(Int64Array::from(vec![
+                        Some(4),
+                        Some(2),
+                        Some(4),
+                        Some(7),
+                        None,
+                    ])),
+                ],
+                None,
+            )
+            .unwrap(),
+        );
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(
+            InListExpr::try_new_from_array(struct_expr, tuples, false, &schema())
+                .unwrap(),
+        );
+        assert_eq!(
+            keeps(expr),
+            vec![
+                (QuadColumn::S, Keep::set([10, 30])),
+                (QuadColumn::O, Keep::set([2, 4])),
+            ]
+        );
     }
 }
