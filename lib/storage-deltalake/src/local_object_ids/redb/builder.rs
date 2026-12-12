@@ -15,11 +15,15 @@ pub const DICTIONARY_DB_FILE: &str = "dictionary.redb";
 /// The name of the term block file within the dictionary directory.
 pub const TERMS_FILE: &str = "terms.dat";
 
-/// The default size of redb's page cache.
+/// The default size of redb's page cache (1 GiB, which is also redb's own default).
 ///
-/// This is enough to keep the internal levels of the B-trees of a dictionary with several hundred
-/// million terms in memory. The leaves are read through the OS page cache.
-pub const DEFAULT_REDB_CACHE_SIZE: usize = 128 * 1024 * 1024;
+/// Reading a page that is not in redb's cache costs a system call and a copy, even if the page is
+/// in the OS page cache. In the `local_object_id_growth` benchmark, a 1 GiB cache decodes random
+/// ids about 40% faster than a 128 MiB cache at 20M terms. Lower this if memory is tight: 128 MiB
+/// still keeps the internal levels of the B-trees of several hundred million terms in memory.
+///
+/// This memory is allocated by redb and is not tracked by DataFusion's memory pool.
+pub const DEFAULT_REDB_CACHE_SIZE: usize = 1024 * 1024 * 1024;
 
 /// A builder for a [`RedbLocalObjectIdDictionary`].
 pub struct LocalDictionaryBuilder {

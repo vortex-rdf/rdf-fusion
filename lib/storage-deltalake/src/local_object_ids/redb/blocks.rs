@@ -19,7 +19,10 @@ use std::sync::RwLock;
 
 /// The default size of the uncompressed slot data of a block. A block is closed before adding a
 /// term would exceed this size.
-pub const DEFAULT_TARGET_BLOCK_SIZE: usize = 4096;
+///
+/// Smaller blocks make decoding scattered ids cheaper. In the `local_object_id_growth` benchmark,
+/// 2 KiB blocks decode random ids faster than 4 KiB and 8 KiB blocks at almost the same size.
+pub const DEFAULT_TARGET_BLOCK_SIZE: usize = 2048;
 
 /// The maximum number of slots in a block, as slots are addressed by a `u16`.
 const MAX_SLOTS: usize = u16::MAX as usize + 1;
