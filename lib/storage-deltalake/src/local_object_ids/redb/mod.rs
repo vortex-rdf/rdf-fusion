@@ -24,6 +24,7 @@ mod blocks;
 mod builder;
 mod cache;
 mod dictionary;
+mod pending;
 mod term;
 
 pub use blocks::DEFAULT_TARGET_BLOCK_SIZE;

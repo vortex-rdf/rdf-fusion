@@ -376,14 +376,14 @@ impl DeltaObjectIdDictionary {
 
                 info!(
                     "Committing {} entries to dictionary for version {}...",
-                    txn.pending_ids().len(),
+                    txn.num_pending(),
                     tx.version
                 );
             }
 
             // Only the last commit must be durable. Intermediate durable commits bound the work
             // that is lost if the sync is interrupted.
-            terms_since_durable += txn.pending_ids().len();
+            terms_since_durable += txn.num_pending();
             versions_since_durable += 1;
             let durable = index + 1 == num_transactions
                 || terms_since_durable >= SYNC_DURABLE_COMMIT_TERMS
@@ -408,7 +408,7 @@ impl DeltaObjectIdDictionary {
         txn: &dyn LocalObjectIdTransaction,
         parquet_options: &TableParquetOptions,
     ) -> Result<bool, DeltaQuadsStorageError> {
-        let pending_count = txn.pending_ids().len();
+        let pending_count = txn.num_pending();
         if pending_count == 0 {
             return Ok(true);
         }
@@ -418,15 +418,7 @@ impl DeltaObjectIdDictionary {
         let mut id_builder = Int64Builder::with_capacity(pending_count);
         let mut term_builder = PlainTermArrayElementBuilder::new();
 
-        for (id, term) in txn.pending_ids() {
-            id_builder.append_value(*id);
-            term_builder.append_raw(
-                term.term_type,
-                &term.value,
-                term.data_type.as_deref(),
-                term.language.as_deref(),
-            );
-        }
+        txn.append_pending(&mut id_builder, &mut term_builder);
 
         let term_array = term_builder.finish().into_array_ref();
         let id_array = Arc::new(id_builder.finish()) as ArrayRef;

@@ -1,9 +1,9 @@
-use crate::local_object_ids::LocalDictionaryTerm;
 use crate::local_object_ids::error::LocalObjectIdError;
 use async_trait::async_trait;
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
-use rdf_fusion_encoding::plain_term::{PlainTermArray, PlainTermScalar};
-use std::collections::HashMap;
+use datafusion::arrow::array::{ArrayRef, Int64Array, Int64Builder, RecordBatch};
+use rdf_fusion_encoding::plain_term::{
+    PlainTermArray, PlainTermArrayElementBuilder, PlainTermScalar,
+};
 use std::sync::Arc;
 
 #[async_trait]
@@ -66,5 +66,13 @@ pub trait LocalObjectIdTransaction: Send + Sync {
     /// a large load, followed by a single durable commit at the end.
     fn set_durable(&mut self, durable: bool);
 
-    fn pending_ids(&self) -> &HashMap<i64, Arc<LocalDictionaryTerm>>;
+    /// Returns the number of terms that were added by this transaction.
+    fn num_pending(&self) -> usize;
+
+    /// Appends the terms that were added by this transaction, and their ids, to the builders.
+    fn append_pending(
+        &self,
+        ids: &mut Int64Builder,
+        terms: &mut PlainTermArrayElementBuilder,
+    );
 }

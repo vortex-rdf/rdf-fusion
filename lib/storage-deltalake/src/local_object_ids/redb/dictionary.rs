@@ -2,6 +2,7 @@ use crate::local_object_ids::redb::blocks::{
     BlockBuilder, BlockDirectoryEntry, BlockStorage, block_slot, decompress_block,
 };
 use crate::local_object_ids::redb::cache::RedbObjectIdCache;
+use crate::local_object_ids::redb::pending::PendingTerms;
 use crate::local_object_ids::redb::{
     BLOCKS_TABLE, FORMAT_VERSION, FORMAT_VERSION_KEY, ID_TO_TERM_TABLE, LAST_FREE_ID_KEY,
     METADATA_TABLE, NEXT_FREE_ID_KEY, RedbTerm, SYNCED_VERSION_KEY, TERM_TO_ID_TABLE,
@@ -13,7 +14,9 @@ use crate::local_object_ids::{
     LocalObjectIdError, LocalObjectIdTransaction, ObjectIdClaim, ObjectIdClaimer,
 };
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, Int64Array, Int64Builder, RecordBatch,
+};
 use datafusion::arrow::datatypes::Int64Type;
 use datafusion::common::runtime::SpawnedTask;
 use rdf_fusion_encoding::EncodingArray;
@@ -21,10 +24,10 @@ use rdf_fusion_encoding::plain_term::{
     PlainTermArray, PlainTermArrayElementBuilder, PlainTermScalar,
 };
 use redb::{
-    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
-    Value, WriteTransaction,
+    CursorError, Database, Durability, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, Table, Value, WriteTransaction,
 };
-use std::collections::HashMap;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -187,8 +190,7 @@ impl LocalObjectIdDictionary for RedbLocalObjectIdDictionary {
             claimed_ids: ObjectIdClaim::new(initial_claim, self.claimer.clone()),
             cache: self.cache.clone(),
             reset_state_on_conflict: initial_claim,
-            pending_hashes: HashMap::new(),
-            pending_ids: HashMap::new(),
+            pending: PendingTerms::default(),
             may_contain_existing_ids: false,
             durable: true,
         }))
@@ -422,9 +424,8 @@ pub struct RedbObjectIdDictionaryTransaction {
     claimed_ids: ObjectIdClaim,
     cache: Option<RedbObjectIdCache>,
     reset_state_on_conflict: Option<(i64, i64)>,
-    /// The ids of the pending terms, by the hash of the term.
-    pending_hashes: HashMap<TermHash, i64>,
-    pending_ids: HashMap<i64, Arc<LocalDictionaryTerm>>,
+    /// The terms added by this transaction.
+    pending: PendingTerms,
     /// Whether some pending ids may already be stored (e.g., ids from a global batch).
     may_contain_existing_ids: bool,
     /// Whether the commit is durable.
@@ -462,7 +463,7 @@ impl RedbObjectIdDictionaryTransaction {
             mut write_txn,
             claimed_ids,
             cache,
-            pending_ids,
+            pending,
             may_contain_existing_ids,
             durable,
             ..
@@ -474,8 +475,7 @@ impl RedbObjectIdDictionaryTransaction {
                 .map_err(|e| LocalObjectIdError::Storage(e.to_string()))?;
         }
 
-        let mut entries = pending_ids.iter().collect::<Vec<_>>();
-        entries.sort_unstable_by_key(|(id, _)| **id);
+        let mut entries = pending.sorted_by_id();
 
         let (committed_len, new_blocks) = {
             let mut id_to_term_table = write_txn.open_table(ID_TO_TERM_TABLE)?;
@@ -505,15 +505,15 @@ impl RedbObjectIdDictionaryTransaction {
                 committed_len,
                 storage.target_block_size,
             );
+            let mut locations = Vec::with_capacity(entries.len());
             let mut hashes = Vec::with_capacity(entries.len());
-            let mut encoded = Vec::new();
-            for (id, term) in entries {
-                encoded.clear();
-                RedbTerm::from(term.as_ref()).encode_into(&mut encoded);
-                let location = block_builder.push(&encoded)?;
-                id_to_term_table.insert(*id, location.pack())?;
-                hashes.push((TermHash::of_encoded(&encoded), *id));
+            for (id, encoded) in entries {
+                let location = block_builder.push(encoded)?;
+                locations.push((id, location.pack()));
+                hashes.push((TermHash::of_encoded(encoded), id));
             }
+            insert_sorted(&mut id_to_term_table, &locations)?;
+            drop(locations);
 
             // Pass 2: Insert the terms into `term_to_id` by hash.
             hashes.sort_unstable();
@@ -557,8 +557,8 @@ impl RedbObjectIdDictionaryTransaction {
         drop(directory);
 
         if let Some(cache) = cache {
-            for (id, term) in pending_ids {
-                cache.insert(term, id);
+            for (id, term) in pending.iter_terms() {
+                cache.insert(Arc::new(term.as_local_dictionary_term()), id);
             }
         }
 
@@ -597,8 +597,8 @@ impl LocalObjectIdTransaction for RedbObjectIdDictionaryTransaction {
             let term_to_id_table = self.write_txn.open_table(TERM_TO_ID_TABLE)?;
             for group in hashes.chunk_by(|a, b| a.0 == b.0) {
                 let (hash, first_index) = group[0];
-                let id = match self.pending_hashes.get(&hash) {
-                    Some(id) => Some(*id),
+                let id = match self.pending.get_by_hash(&hash) {
+                    Some(id) => Some(id),
                     None => {
                         let id = term_to_id_table.get(hash)?.map(|g| g.value());
                         if let (Some(id), Some(cache)) = (id, &self.cache) {
@@ -618,13 +618,15 @@ impl LocalObjectIdTransaction for RedbObjectIdDictionaryTransaction {
         // Assign new ids in the order of the array.
         unresolved.sort_unstable_by_key(|(_, index)| *index);
         for (hash, index) in unresolved {
-            let id = match self.pending_hashes.get(&hash) {
-                Some(id) => *id,
+            let id = match self.pending.get_by_hash(&hash) {
+                Some(id) => id,
                 None => {
                     let next_id = self.claimed_ids.acquire_next_id().await?;
-                    let term = term_at(&parts, index).as_local_dictionary_term();
-                    self.pending_hashes.insert(hash, next_id.id);
-                    self.pending_ids.insert(next_id.id, Arc::new(term));
+                    self.pending.push_with_hash(
+                        next_id.id,
+                        hash,
+                        &term_at(&parts, index),
+                    );
                     if next_id.newly_claimed.is_some() {
                         self.reset_state_on_conflict = next_id.newly_claimed;
                     }
@@ -656,20 +658,13 @@ impl LocalObjectIdTransaction for RedbObjectIdDictionaryTransaction {
 
         let current_claim = self.claimed_ids.peek_current_claim();
         let mut max_id: Option<i64> = None;
-        let mut scratch = Vec::new();
 
         self.may_contain_existing_ids = true;
-        self.pending_ids.reserve(batch.num_rows());
-        self.pending_hashes.reserve(batch.num_rows());
+        self.pending.reserve(batch.num_rows());
         for i in 0..batch.num_rows() {
             let id = id_col.value(i);
             max_id = Some(max_id.map_or(id, |m| m.max(id)));
-
-            let term = term_at(&parts, i);
-            self.pending_hashes
-                .insert(TermHash::of_term(&term, &mut scratch), id);
-            self.pending_ids
-                .insert(id, Arc::new(term.as_local_dictionary_term()));
+            self.pending.push(id, &term_at(&parts, i));
         }
 
         if let (Some(max_id), Some((next_free, last_free))) = (max_id, current_claim)
@@ -715,9 +710,52 @@ impl LocalObjectIdTransaction for RedbObjectIdDictionaryTransaction {
         self.durable = durable;
     }
 
-    fn pending_ids(&self) -> &HashMap<i64, Arc<LocalDictionaryTerm>> {
-        &self.pending_ids
+    fn num_pending(&self) -> usize {
+        self.pending.len()
     }
+
+    fn append_pending(
+        &self,
+        ids: &mut Int64Builder,
+        terms: &mut PlainTermArrayElementBuilder,
+    ) {
+        for (id, term) in self.pending.iter_terms() {
+            ids.append_value(id);
+            append_term(terms, &term);
+        }
+    }
+}
+
+/// Inserts entries with strictly increasing keys into `table`.
+///
+/// Consecutive entries that fall into the same gap between existing keys are inserted with a
+/// single cursor, which redb applies in bulk instead of descending the tree for every key. New
+/// object ids are usually larger than all stored ids, so a batch is typically a single run.
+fn insert_sorted(
+    table: &mut Table<'_, i64, u64>,
+    entries: &[(i64, u64)],
+) -> Result<(), LocalObjectIdError> {
+    let mut index = 0;
+    while index < entries.len() {
+        let start = index;
+        let mut cursor = table.lower_bound_mut(Bound::Included(entries[index].0))?;
+        while let Some((key, value)) = entries.get(index) {
+            match cursor.insert_before(key, value) {
+                Ok(()) => index += 1,
+                Err(CursorError::UnorderedKey) => break,
+                Err(error) => return Err(redb::Error::from(error).into()),
+            }
+        }
+        cursor.close()?;
+
+        // The cursor rejects a key that is already stored. Overwrite it.
+        if index == start {
+            let (key, value) = entries[index];
+            table.insert(key, value)?;
+            index += 1;
+        }
+    }
+    Ok(())
 }
 
 fn append_term(builder: &mut PlainTermArrayElementBuilder, term: &RedbTerm<'_>) {
@@ -837,6 +875,42 @@ mod tests {
             drop(dictionary);
             let _ = std::fs::remove_dir_all(dir.path());
         }
+    }
+
+    #[test]
+    fn insert_sorted_interleaved_and_existing_keys() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let write_txn = db.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ID_TO_TERM_TABLE).unwrap();
+            for key in [10, 20, 30] {
+                table.insert(key, 0).unwrap();
+            }
+            let entries = [(5, 1), (15, 2), (20, 3), (25, 4), (35, 5), (36, 6)];
+            insert_sorted(&mut table, &entries).unwrap();
+
+            let stored = table
+                .iter()
+                .unwrap()
+                .map(|e| e.map(|(k, v)| (k.value(), v.value())).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                stored,
+                [
+                    (5, 1),
+                    (10, 0),
+                    (15, 2),
+                    (20, 3),
+                    (25, 4),
+                    (30, 0),
+                    (35, 5),
+                    (36, 6)
+                ]
+            );
+        }
+        write_txn.commit().unwrap();
     }
 
     #[tokio::test]
