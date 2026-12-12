@@ -1,6 +1,6 @@
 use crate::error::DeltaQuadsStorageError;
 use crate::local_object_ids::{
-    LocalObjectIdDictionary, LocalObjectIdTransaction, RedbObjectIdDictionaryBuilder,
+    LocalDictionaryBuilder, LocalObjectIdDictionary, LocalObjectIdTransaction,
 };
 use crate::objectids::encoding::writer::DeltaObjectIdDictionaryWriter;
 use crate::objectids::{DeltaObjectIdClaimer, ObjectIdClaimerPutMode};
@@ -59,7 +59,7 @@ fn claimer_put_mode(
 /// The path is unique for the location and the id of the table. A table that is created again at
 /// the same location (e.g., after deleting the storage) has a new id and, therefore, a new local
 /// dictionary. Otherwise, the local dictionary of the deleted table would be used.
-fn get_redb_path(
+fn get_local_dictionary_path(
     options: &RdfFusionOptions,
     table: &DeltaTable,
 ) -> Result<Option<std::path::PathBuf>, DeltaQuadsStorageError> {
@@ -89,14 +89,11 @@ fn get_redb_path(
         write!(&mut dir_name, "{byte:02x}").unwrap();
     }
 
-    info!(
-        "Using redb database file '{dir_name}/dictionary.redb' for location '{location}'."
-    );
+    info!("Using local dictionary directory '{dir_name}' for location '{location}'.");
     Ok(Some(
         std::path::PathBuf::from(work_dir)
             .join("dictionaries")
-            .join(dir_name)
-            .join("dictionary.redb"),
+            .join(dir_name),
     ))
 }
 
@@ -107,8 +104,8 @@ fn create_local_dictionary(
     claimer: Arc<DeltaObjectIdClaimer>,
 ) -> Result<Arc<dyn LocalObjectIdDictionary>, DeltaQuadsStorageError> {
     let builder = match &db_path {
-        Some(path) => RedbObjectIdDictionaryBuilder::new_on_disk(path),
-        None => RedbObjectIdDictionaryBuilder::new_in_memory(),
+        Some(path) => LocalDictionaryBuilder::new_on_disk(path),
+        None => LocalDictionaryBuilder::new_in_memory(),
     };
     let dictionary = builder
         .with_cache_size(options.storage.delta.object_id_cache_size)
@@ -163,7 +160,7 @@ impl DeltaObjectIdDictionary {
             .await?;
         let table_schema = Arc::new(Schema::new(arrow_columns));
 
-        let db_path = get_redb_path(options, &table)?;
+        let db_path = get_local_dictionary_path(options, &table)?;
         let put_mode = claimer_put_mode(options, log_store.config().location());
         let claimer = Arc::new(DeltaObjectIdClaimer::new(
             Arc::clone(&log_store),
@@ -219,7 +216,7 @@ impl DeltaObjectIdDictionary {
             put_mode,
         ));
 
-        let db_path = get_redb_path(&options, &table)?;
+        let db_path = get_local_dictionary_path(&options, &table)?;
         let local_dictionary = create_local_dictionary(&options, db_path, claimer)?;
 
         let table = Arc::new(RwLock::new(table));
@@ -333,7 +330,8 @@ impl DeltaObjectIdDictionary {
             transactions.len()
         );
 
-        for tx in transactions {
+        let num_transactions = transactions.len();
+        for (index, tx) in transactions.into_iter().enumerate() {
             let file_paths: Vec<String> = tx
                 .added_files
                 .into_iter()
@@ -341,6 +339,9 @@ impl DeltaObjectIdDictionary {
                 .collect();
 
             let mut txn = self.local_dictionary.transaction().await?;
+            // Only the last commit must be durable. If the sync is interrupted, it is resumed from
+            // the last durable version.
+            txn.set_durable(index + 1 == num_transactions);
 
             if !file_paths.is_empty() {
                 info!(
