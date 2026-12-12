@@ -6,14 +6,19 @@ use ::rdf_fusion::execution::RdfFusionContextBuilder;
 use ::rdf_fusion::storage::delta::DeltaQuadsStorageBuilder;
 use ::rdf_fusion::storage::memory::MemoryQuadStorage;
 use ::rdf_fusion::storage::parquet::{ParquetQuadStorage, RdfParquetLoader};
+use ::rdf_fusion::storage::vortex::{VortexOpenMode, VortexQuadStorage};
 use ::rdf_fusion::store::Store;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::prelude::SessionConfig;
 use deltalake::logstore::{IORuntime, LogStoreRef, StorageConfig, logstore_with};
+use futures::stream;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
-use rdf_fusion_common::RdfInput;
+use rdf_fusion_common::{Quad, RdfInput};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Handle;
+use vortex_rdf_core::{IndexType, LayoutStrategy, RawQuad, VortexRdfStore};
 
 /// Registers a shared [`InMemory`] object store in the given runtime environment and returns a
 /// log store backed by it. The same object store must be used both when writing the delta data
@@ -136,4 +141,85 @@ pub fn parquet_store_factory(encoding: QuadStorageEncodingName) -> StoreFactory 
             Ok(Store::new(context))
         })
     })
+}
+
+/// Creates the [`Store`] using the read-only vortex storage. The test graphs are loaded into a
+/// memory store first, then written to a vortex file that is opened with `mode`.
+pub fn vortex_store_factory(
+    indexes: Vec<IndexType>,
+    mode: VortexOpenMode,
+    target_partitions: usize,
+) -> StoreFactory {
+    Arc::new(move |store_config| {
+        let indexes = indexes.clone();
+        Box::pin(async move {
+            let runtime_env = Arc::clone(&store_config.runtime_env);
+            let context =
+                RdfFusionContextBuilder::new(Arc::new(MemoryQuadStorage::new()))
+                    .with_runtime_env(Some(Arc::clone(&runtime_env)))
+                    .with_single_partition_session_config()
+                    .build()?;
+            let memory = Store::new(context);
+            load_test_graphs(&memory, store_config).await?;
+
+            let quads = memory
+                .quads_for_pattern(None, None, None, None)
+                .await?
+                .try_collect_to_vec()
+                .await?;
+            vortex_store_from_quads(
+                quads,
+                indexes,
+                mode,
+                target_partitions,
+                Some(runtime_env),
+            )
+            .await
+        })
+    })
+}
+
+/// Builds a vortex file from `quads` and opens a [`Store`] over it.
+pub async fn vortex_store_from_quads(
+    quads: Vec<Quad>,
+    indexes: Vec<IndexType>,
+    mode: VortexOpenMode,
+    target_partitions: usize,
+    runtime_env: Option<Arc<RuntimeEnv>>,
+) -> anyhow::Result<Store> {
+    let raw = quads
+        .iter()
+        .map(|q| Ok(RawQuad::from_quad(q)))
+        .collect::<Vec<_>>();
+    let built = VortexRdfStore::from_quads(
+        stream::iter(raw),
+        LayoutStrategy::Dictionary,
+        indexes,
+    )
+    .await?;
+    let bytes = built.to_bytes().await?;
+
+    let file = tempfile::NamedTempFile::new()?;
+    tokio::fs::write(file.path(), bytes).await?;
+    let storage = VortexQuadStorage::open(file.path(), mode).await?;
+    drop(file);
+    // With several partitions, even the small test stores split, so the partitioned plans run.
+    let storage = if target_partitions > 1 {
+        storage.with_min_rows_per_partition(NonZeroUsize::MIN)
+    } else {
+        storage
+    };
+
+    let builder = RdfFusionContextBuilder::new(Arc::new(storage));
+    let builder = if target_partitions == 1 {
+        builder.with_single_partition_session_config()
+    } else {
+        builder.with_session_config(Some(
+            SessionConfig::new()
+                .with_batch_size(8192)
+                .with_target_partitions(target_partitions),
+        ))
+    };
+    let context = builder.with_runtime_env(runtime_env).build()?;
+    Ok(Store::new(context))
 }

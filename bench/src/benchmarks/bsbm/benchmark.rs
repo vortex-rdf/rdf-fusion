@@ -2,7 +2,7 @@ use crate::BenchQuadStorageTypeArg;
 use crate::benchmarks::bsbm::operation::list_operations;
 use crate::benchmarks::bsbm::report::{BsbmReport, ExploreReportBuilder, QueryDetails};
 
-use crate::benchmarks::bsbm::use_case::BsbmUseCase;
+use crate::benchmarks::bsbm::use_case::{BsbmQuerySelection, BsbmUseCase};
 use crate::benchmarks::bsbm::{BusinessIntelligenceUseCase, ExploreUseCase, NumProducts};
 use crate::benchmarks::{Benchmark, BenchmarkName};
 use crate::environment::BenchmarkContext;
@@ -14,7 +14,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use datafusion::common::runtime::SpawnedTask;
 use futures::StreamExt;
-use rdf_fusion::common::{RdfFormat, RdfSortOrder};
+use rdf_fusion::common::RdfFormat;
 use rdf_fusion::storage::rdf_files::{RdfFileScanOptions, RdfFileSourceConfig};
 use rdf_fusion::store::Store;
 use std::marker::PhantomData;
@@ -43,6 +43,8 @@ struct BsbmFilePaths {
 pub struct BsbmBenchmark<TUseCase: BsbmUseCase> {
     /// The name of the benchmark.
     name: BenchmarkName,
+    /// The number of products in the dataset.
+    num_products: NumProducts,
     /// How many queries to execute at most.
     max_query_count: Option<u64>,
     /// Path file.
@@ -77,6 +79,7 @@ impl<TUseCase: BsbmUseCase> BsbmBenchmark<TUseCase> {
 
         Ok(Self {
             name: TUseCase::name().into_benchmark_name(num_products, max_query_count),
+            num_products,
             max_query_count,
             paths,
             phantom_data: PhantomData,
@@ -104,6 +107,50 @@ impl<TUseCase: BsbmUseCase> BsbmBenchmark<TUseCase> {
         println!("Queries loaded.");
         Ok(result)
     }
+
+    /// Returns one instance of each query as `(name, text)` pairs (see [BsbmUseCase::queries]).
+    pub fn queries(
+        &self,
+        ctx: &BenchmarkContext,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        self.resolve(ctx, TUseCase::queries(self.num_products))
+    }
+
+    /// Returns instances with an empty result as `(name, text)` pairs (see
+    /// [BsbmUseCase::empty_queries]).
+    pub fn empty_queries(
+        &self,
+        ctx: &BenchmarkContext,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        self.resolve(ctx, TUseCase::empty_queries(self.num_products)?)
+    }
+
+    /// Looks up the text of the selected query instances.
+    fn resolve(
+        &self,
+        ctx: &BenchmarkContext,
+        selections: Vec<BsbmQuerySelection>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let operations = self.list_operations(ctx)?;
+        selections
+            .into_iter()
+            .map(|selection| {
+                let operation = match selection.line {
+                    // Line 1 is the header of the CSV file.
+                    Some(line) => line.checked_sub(2).and_then(|idx| operations.get(idx)),
+                    None => operations.iter().find(|op| op.name() == selection.query),
+                }
+                .with_context(|| format!("No instance for {selection:?}"))?;
+                anyhow::ensure!(
+                    operation.name() == selection.query,
+                    "Expected an instance of {} for {selection:?} but got {}",
+                    selection.query,
+                    operation.name()
+                );
+                Ok((selection.name, operation.text().to_owned()))
+            })
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -130,17 +177,7 @@ impl<TUseCase: BsbmUseCase + 'static> Benchmark for BsbmBenchmark<TUseCase> {
                 self.prepare_delta_store(ctx, print_info).await
             }
             BenchQuadStorageTypeArg::Parquet => {
-                // The benchmark uses a single Parquet file, which supports one sort order.
-                let sort_orders = &ctx.rdf_fusion_options().storage.parquet.sort_orders;
-                if sort_orders.len() > 1 {
-                    anyhow::bail!(
-                        "The BSBM benchmarks support a single sort order, but got {}",
-                        sort_orders.len()
-                    );
-                }
-                let sort_order = sort_orders.first().cloned();
-                self.prepare_parquet_store(ctx, print_info, sort_order)
-                    .await
+                self.prepare_parquet_store(ctx, print_info).await
             }
         }
     }
@@ -162,7 +199,6 @@ impl<TUseCase: BsbmUseCase> BsbmBenchmark<TUseCase> {
         &self,
         ctx: &BenchmarkContext<'_>,
         print_info: bool,
-        sort_order: Option<RdfSortOrder>,
     ) -> anyhow::Result<Store> {
         if print_info {
             println!("Generating Parquet dataset ...");
@@ -174,11 +210,8 @@ impl<TUseCase: BsbmUseCase> BsbmBenchmark<TUseCase> {
             format: RdfFormat::NTriples,
         };
 
-        ctx.dump_to_parquet(
-            vec![(rdf_fusion::common::GraphName::DefaultGraph, source)],
-            sort_order,
-        )
-        .await?;
+        ctx.dump_to_parquet(vec![(rdf_fusion::common::GraphName::DefaultGraph, source)])
+            .await?;
 
         if print_info {
             println!("Parquet dataset generated.");

@@ -1,10 +1,11 @@
 use crate::RdfFusionExprBuilderContext;
+use crate::expr::expr_data_type;
 use crate::join::{SparqlJoinNode, SparqlJoinType};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
     Column, ExprSchema, JoinConstraint, JoinType, NullEquality, plan_err,
 };
-use datafusion::logical_expr::{Expr, ExprSchemable, Join, UserDefinedLogicalNode};
+use datafusion::logical_expr::{Expr, Join, UserDefinedLogicalNode};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use rdf_fusion_common::DFResult;
 use rdf_fusion_extensions::RdfFusionContextView;
@@ -160,7 +161,7 @@ impl<'a> SparqlJoinLowering<'a> {
         let projections = self.create_join_projections(node, &lhs, &rhs, true)?;
 
         let mut join_schema = lhs.schema().as_ref().clone();
-        join_schema.merge(rhs.schema());
+        crate::schema::merge_schema(&mut join_schema, rhs.schema());
         let expr_builder_root =
             RdfFusionExprBuilderContext::new(self.context, &join_schema);
 
@@ -212,7 +213,7 @@ impl<'a> SparqlJoinLowering<'a> {
         requires_coalesce: bool,
     ) -> DFResult<Vec<Expr>> {
         let mut join_schema = lhs.schema().as_ref().clone();
-        join_schema.merge(rhs.schema());
+        crate::schema::merge_schema(&mut join_schema, rhs.schema());
         let expr_builder_root =
             RdfFusionExprBuilderContext::new(self.context, &join_schema);
 
@@ -258,7 +259,7 @@ impl<'a> SparqlJoinLowering<'a> {
         let rhs = LogicalPlanBuilder::new(node.rhs().clone()).alias("rhs")?;
 
         let mut join_schema = lhs.schema().as_ref().clone();
-        join_schema.merge(rhs.schema());
+        crate::schema::merge_schema(&mut join_schema, rhs.schema());
         let expr_builder_root =
             RdfFusionExprBuilderContext::new(self.context, &join_schema);
 
@@ -305,9 +306,9 @@ fn value_from_joined(
     let expr = match (lhs_keys.contains(variable), rhs_keys.contains(variable)) {
         (true, true) => {
             if requires_coalesce {
-                let lhs_field = lhs_expr.to_field(expr_builder_root.schema())?.1;
-                let rhs_field = rhs_expr.to_field(expr_builder_root.schema())?.1;
-                if lhs_field.data_type() != rhs_field.data_type() {
+                let lhs_type = expr_data_type(&lhs_expr, expr_builder_root.schema())?;
+                let rhs_type = expr_data_type(&rhs_expr, expr_builder_root.schema())?;
+                if lhs_type != rhs_type {
                     return plan_err!(
                         "The two columns for creating a COALESCE are different."
                     );

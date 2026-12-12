@@ -1,8 +1,9 @@
 use crate::RdfFusionExprBuilder;
 use crate::RdfFusionLogicalPlanBuilderContext;
+use crate::expr::expr_data_type;
 use crate::join::compute_sparql_join_columns;
 use crate::logical_plan_builder::build_projections_for_encoding_alignment;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::ExprSchema;
 use datafusion::common::{
     Column, DFSchema, Spans, exec_datafusion_err, plan_datafusion_err, plan_err,
@@ -11,8 +12,8 @@ use datafusion::functions_aggregate::count::count;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarUDF, Subquery, and, col,
-    exists, lit, not_exists,
+    Expr, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarUDF, Subquery, and,
+    col, exists, lit, not_exists,
 };
 use rdf_fusion_common::DFResult;
 use rdf_fusion_common::{TermRef, ThinError, VariableRef};
@@ -111,7 +112,10 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
     /// # Relevant Resources
     /// - [SPARQL 1.1 - Coalesce](https://www.w3.org/TR/sparql11-query/#func-coalesce)
     pub fn coalesce(&self, args: Vec<Expr>) -> DFResult<RdfFusionExprBuilder<'context>> {
-        self.apply_builtin(BuiltinName::Coalesce, args)
+        self.try_create_builder_for_udf(
+            &FunctionName::Builtin(BuiltinName::Coalesce),
+            args,
+        )
     }
 
     /// Creates an expression that generates a new blank node.
@@ -147,6 +151,49 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
     /// - [SPARQL 1.1 - CONCAT](https://www.w3.org/TR/sparql11-query/#func-concat)
     pub fn concat(&self, args: Vec<Expr>) -> DFResult<RdfFusionExprBuilder<'context>> {
         self.apply_builtin(BuiltinName::Concat, args)
+    }
+
+    /// Creates an aggregate expression for `COUNT(*)` or `COUNT(DISTINCT *)`.
+    ///
+    /// For `COUNT(*)` (or `COUNT(DISTINCT *)` on a zero-column schema), a non-null constant literal
+    /// is counted so that empty solution mappings are still counted.
+    ///
+    /// For `COUNT(DISTINCT *)` with one or more columns, all columns in the current schema are
+    /// normalized to a term-equality-preserving encoding and packed into a non-null `struct(...)`.
+    /// Because the outer struct is never `NULL`, solution mappings where some or all variables are
+    /// unbound (`NULL`) are preserved and deduplicated accurately instead of being skipped.
+    ///
+    /// # Relevant Resources
+    /// - [SPARQL 1.1 - Count](https://www.w3.org/TR/sparql11-query/#defn_aggCount)
+    pub fn count_star(&self, distinct: bool) -> DFResult<RdfFusionExprBuilder<'context>> {
+        if !distinct || self.schema.fields().is_empty() {
+            let lit = self
+                .literal(&rdf_fusion_common::Literal::from(1))?
+                .build()?;
+            return self.try_create_builder(lit)?.count(distinct);
+        }
+
+        let columns = self
+            .schema
+            .columns()
+            .into_iter()
+            .map(|c| {
+                self.try_create_builder(Expr::Column(c))?
+                    .with_any_encoding(&[
+                        EncodingName::PlainTerm,
+                        EncodingName::String,
+                        EncodingName::ObjectId,
+                    ])?
+                    .build()
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+
+        let row_struct = datafusion::functions::core::expr_fn::r#struct(columns);
+        self.apply_udaf(
+            FunctionName::Builtin(BuiltinName::Count),
+            vec![row_struct],
+            true,
+        )
     }
 
     /// Creates an expression that computes a pseudo-random value between 0 and 1.
@@ -193,7 +240,7 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
     /// Creates a null literal expression.
     ///
     /// This is used to represent unbound variables or errors.
-    pub fn null_literal(&'context self) -> DFResult<RdfFusionExprBuilder<'context>> {
+    pub fn null_literal(&self) -> DFResult<RdfFusionExprBuilder<'context>> {
         let scalar = DefaultPlainTermEncoder.encode_term(ThinError::expected())?;
         self.try_create_builder(lit(scalar.into_scalar_value()))
     }
@@ -260,7 +307,7 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
             };
 
             return self
-                .native_boolean_as_term(Expr::ScalarSubquery(subquery).gt(lit(0)));
+                .native_boolean_as_term(Expr::ScalarSubquery(subquery).gt(lit(0i64)));
         }
 
         let join_columns = compute_sparql_join_columns(
@@ -421,12 +468,12 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
         &self,
         expr: Expr,
     ) -> DFResult<RdfFusionExprBuilder<'context>> {
-        let field = expr.to_field(self.schema)?.1;
-        if field.data_type() != &DataType::Int64 {
+        let data_type = expr_data_type(&expr, self.schema)?;
+        if data_type != DataType::Int64 {
             return plan_err!(
                 "Expected Int64 argument for {}, got {}",
                 BuiltinName::NativeInt64AsTerm,
-                field.data_type()
+                data_type
             );
         }
 
@@ -441,17 +488,28 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
         &self,
         expr: Expr,
     ) -> DFResult<RdfFusionExprBuilder<'context>> {
-        let field = expr.to_field(self.schema)?.1;
-        if field.data_type() != &DataType::Boolean {
+        let data_type = expr_data_type(&expr, self.schema)?;
+        if data_type != DataType::Boolean {
             return plan_err!(
                 "Expected boolean arguments for {}, got {}",
                 BuiltinName::NativeBooleanAsTerm,
-                field.data_type()
+                data_type
             );
         }
 
+        self.wrap_native_boolean_as_term(expr)
+    }
+
+    pub(crate) fn wrap_native_boolean_as_term(
+        &self,
+        expr: Expr,
+    ) -> DFResult<RdfFusionExprBuilder<'context>> {
         let udf = self.create_builtin_udf(BuiltinName::NativeBooleanAsTerm)?;
-        self.try_create_builder(udf.call(vec![expr]))
+        Ok(RdfFusionExprBuilder::new_with_encoding(
+            *self,
+            udf.call(vec![expr]),
+            EncodingName::TypedFamily,
+        ))
     }
 
     //
@@ -466,19 +524,17 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
     /// - [SPARQL 1.1 - Logical-and](https://www.w3.org/TR/sparql11-query/#func-logical-and)
     /// - [SPARQL 1.1 - Filter Evaluation](https://www.w3.org/TR/sparql11-query/#evaluation)
     pub fn and(&self, lhs: Expr, rhs: Expr) -> DFResult<RdfFusionExprBuilder<'context>> {
-        let lhs_field = lhs.to_field(self.schema)?.1;
-        let rhs_field = rhs.to_field(self.schema)?.1;
-        if lhs_field.data_type() != &DataType::Boolean
-            || rhs_field.data_type() != &DataType::Boolean
-        {
+        let lhs_type = expr_data_type(&lhs, self.schema)?;
+        let rhs_type = expr_data_type(&rhs, self.schema)?;
+        if lhs_type != DataType::Boolean || rhs_type != DataType::Boolean {
             return plan_err!(
                 "Expected boolean arguments for and, got {} and {}",
-                lhs_field.data_type(),
-                rhs_field.data_type()
+                lhs_type,
+                rhs_type
             );
         }
 
-        self.native_boolean_as_term(lhs.and(rhs))
+        self.wrap_native_boolean_as_term(lhs.and(rhs))
     }
 
     /// Creates a SPARQL logical OR expression.
@@ -493,19 +549,17 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
         lhs: Expr,
         rhs: Expr,
     ) -> DFResult<RdfFusionExprBuilder<'context>> {
-        let lhs_field = lhs.to_field(self.schema)?.1;
-        let rhs_field = rhs.to_field(self.schema)?.1;
-        if lhs_field.data_type() != &DataType::Boolean
-            || rhs_field.data_type() != &DataType::Boolean
-        {
+        let lhs_type = expr_data_type(&lhs, self.schema)?;
+        let rhs_type = expr_data_type(&rhs, self.schema)?;
+        if lhs_type != DataType::Boolean || rhs_type != DataType::Boolean {
             return plan_err!(
                 "Expected boolean arguments for and, got {} and {}",
-                lhs_field.data_type(),
-                rhs_field.data_type()
+                lhs_type,
+                rhs_type
             );
         }
 
-        self.native_boolean_as_term(lhs.or(rhs))
+        self.wrap_native_boolean_as_term(lhs.or(rhs))
     }
 
     //
@@ -567,8 +621,40 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
         name: BuiltinName,
         args: Vec<Expr>,
     ) -> DFResult<RdfFusionExprBuilder<'context>> {
-        let expr = self.apply_with_args_no_builder(&FunctionName::Builtin(name), args)?;
-        self.try_create_builder(expr)
+        let encodings = self.get_encodings(&args)?;
+        self.apply_builtin_with_known_encodings(name, args, encodings)
+    }
+
+    /// Like [`Self::apply_builtin_with_args`], when the encodings of `args` are already known.
+    pub(crate) fn apply_builtin_with_known_encodings(
+        &self,
+        name: BuiltinName,
+        args: Vec<Expr>,
+        encodings: Vec<EncodingName>,
+    ) -> DFResult<RdfFusionExprBuilder<'context>> {
+        let function_name = FunctionName::Builtin(name);
+        let (udf, args, input_encoding) =
+            self.prepare_udf_call(&function_name, args, encodings)?;
+        if args.is_empty() {
+            return self.try_create_builder(udf.call(args));
+        }
+        let arg_data_type = self
+            .encodings()
+            .get_data_types(&[input_encoding])
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                plan_datafusion_err!("Encoding '{input_encoding:?}' is not available")
+            })?;
+        let arg_types = vec![arg_data_type; args.len()];
+        let arg_refs = args.iter().collect::<Vec<_>>();
+        let return_encoding =
+            self.infer_udf_return_encoding(&udf, &arg_types, &arg_refs)?;
+        Ok(RdfFusionExprBuilder::new_with_encoding(
+            *self,
+            udf.call(args),
+            return_encoding,
+        ))
     }
 
     /// Similar to [Self::apply_builtin_with_args] but does not wrap the resulting expression
@@ -579,6 +665,17 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
         name: &FunctionName,
         args: Vec<Expr>,
     ) -> DFResult<Expr> {
+        let encodings = self.get_encodings(&args)?;
+        let (udf, args, _) = self.prepare_udf_call(name, args, encodings)?;
+        Ok(udf.call(args))
+    }
+
+    pub(crate) fn prepare_udf_call(
+        &self,
+        name: &FunctionName,
+        args: Vec<Expr>,
+        encodings: Vec<EncodingName>,
+    ) -> DFResult<(Arc<ScalarUDF>, Vec<Expr>, EncodingName)> {
         let udf = self.rdf_fusion_context.functions().udf(name)?;
         let supported_encodings = self.registry().udf_supported_encodings(name)?;
 
@@ -586,19 +683,51 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
             return plan_err!("No supported encodings for builtin '{}'", name);
         }
 
-        let encodings = self.get_encodings(&args)?;
         let input_encoding = decide_input_encoding(&supported_encodings, &encodings)?;
 
         let args = args
             .into_iter()
-            .map(|expr| {
-                self.try_create_builder(expr)?
+            .zip(encodings)
+            .map(|(expr, encoding)| {
+                RdfFusionExprBuilder::new_with_encoding(*self, expr, encoding)
                     .with_encoding(input_encoding)?
                     .build()
             })
             .collect::<DFResult<Vec<_>>>()?;
 
-        Ok(udf.call(args))
+        Ok((udf, args, input_encoding))
+    }
+
+    fn infer_udf_return_encoding(
+        &self,
+        udf: &ScalarUDF,
+        arg_types: &[DataType],
+        args: &[&Expr],
+    ) -> DFResult<EncodingName> {
+        let arg_fields = arg_types
+            .iter()
+            .map(|dt| Arc::new(Field::new("", dt.clone(), true)))
+            .collect::<Vec<_>>();
+        let scalar_arguments = args
+            .iter()
+            .map(|arg| match arg {
+                Expr::Literal(sv, _) => Some(sv),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalar_arguments,
+        })?;
+        self.encodings()
+            .try_get_encoding_name(field.data_type())
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "UDF '{}' does not return a valid RDF term encoding. Data Type: {}",
+                    udf.name(),
+                    field.data_type()
+                )
+            })
     }
 
     //
@@ -619,16 +748,16 @@ impl<'context> RdfFusionExprBuilderContext<'context> {
     /// Returns an error if any [Expr] does not evaluate to an RDF term.
     pub(crate) fn get_encodings(&self, args: &[Expr]) -> DFResult<Vec<EncodingName>> {
         args.iter()
-            .map(|expr| Ok(expr.to_field(self.schema)?.1))
-            .map(|field| {
-                field.and_then(|field| {
-                    self.encodings()
-                        .try_get_encoding_name(field.data_type())
-                        .ok_or(exec_datafusion_err!(
+            .map(|expr| {
+                let data_type = expr_data_type(expr, self.schema)?;
+                self.encodings()
+                    .try_get_encoding_name(&data_type)
+                    .ok_or_else(|| {
+                        exec_datafusion_err!(
                             "Data type is not an RDF term '{}'",
-                            field
-                        ))
-                })
+                            data_type
+                        )
+                    })
             })
             .collect::<DFResult<Vec<_>>>()
     }

@@ -11,7 +11,7 @@ repository.workspace = true
 documentation = "https://docs.rs/rdf-fusion"
 description = "An embeddable SPARQL engine built on Apache DataFusion"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 
 [dependencies]
 datafusion.workspace = true
@@ -34,6 +34,7 @@ url.workspace = true
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rdf-fusion-storage-deltalake.workspace = true
+rdf-fusion-storage-vortex.workspace = true
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 deltalake.workspace = true

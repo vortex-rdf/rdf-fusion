@@ -36,16 +36,74 @@ impl OptimizerRule for BgpPushdownRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> DFResult<Transformed<LogicalPlan>> {
-        plan.transform_up(|plan| {
-            let new_plan = pushdown_decode(&plan)?
-                .or(pushdown_filter(&plan)?)
-                .or(pushdown_projection(&plan)?);
-            match new_plan {
-                Some(new_plan) => Ok(Transformed::yes(new_plan)),
-                None => Ok(Transformed::no(plan)),
-            }
-        })
+        if !has_pushdown_candidate(&plan)? {
+            return Ok(Transformed::no(plan));
+        }
+
+        plan.transform_down_up(
+            |plan| {
+                if is_bgp_node(&plan) {
+                    Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump))
+                } else {
+                    Ok(Transformed::no(plan))
+                }
+            },
+            |plan| {
+                let new_plan = pushdown_decode(&plan)?
+                    .or(pushdown_filter(&plan)?)
+                    .or(pushdown_projection(&plan)?);
+                match new_plan {
+                    Some(new_plan) => Ok(Transformed::yes(new_plan)),
+                    None => Ok(Transformed::no(plan)),
+                }
+            },
+        )
     }
+}
+
+fn is_bgp_node(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Extension(Extension { node }) if node.as_any().is::<BgpNode>()
+    )
+}
+
+fn is_quad_pattern_node(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Extension(Extension { node }) if node.as_any().is::<QuadPatternNode>()
+    )
+}
+
+fn has_pushdown_candidate(plan: &LogicalPlan) -> DFResult<bool> {
+    let mut found = false;
+    plan.apply(|plan| {
+        if is_bgp_node(plan) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        let is_candidate = match plan {
+            LogicalPlan::Filter(filter) => is_bgp_node(&filter.input),
+            LogicalPlan::Projection(projection) => {
+                is_bgp_node(&projection.input) || is_quad_pattern_node(&projection.input)
+            }
+            LogicalPlan::Extension(Extension { node }) => node
+                .as_any()
+                .downcast_ref::<DecodeObjectIdsNode>()
+                .is_some_and(|decode| {
+                    decode
+                        .inputs()
+                        .first()
+                        .is_some_and(|input| is_bgp_node(input))
+                }),
+            _ => false,
+        };
+        if is_candidate {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
 }
 
 /// Absorbs a [DecodeObjectIdsNode] into a [BgpNode].
@@ -144,7 +202,8 @@ fn pushdown_filter(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     }))
 }
 
-/// Pushes a [LogicalPlan::Projection] into a [BgpNode] and its patterns.
+/// Pushes a [LogicalPlan::Projection] into a [BgpNode] (and its patterns) or into a standalone
+/// [QuadPatternNode].
 fn pushdown_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     let LogicalPlan::Projection(projection) = plan else {
         return Ok(None);
@@ -152,19 +211,20 @@ fn pushdown_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     let LogicalPlan::Extension(Extension { node }) = projection.input.as_ref() else {
         return Ok(None);
     };
+    if let Some(quad_pattern) = node.as_any().downcast_ref::<QuadPatternNode>() {
+        return pushdown_projection_into_quad_pattern(projection, quad_pattern);
+    }
     let Some(bgp) = node.as_any().downcast_ref::<BgpNode>() else {
         return Ok(None);
     };
 
     // 1. Determine required columns
-    let mut required_columns = HashSet::new();
     let mut proj_required_columns = HashSet::new();
-
     for expr in &projection.expr {
-        expr_to_columns(expr, &mut required_columns)?;
         expr_to_columns(expr, &mut proj_required_columns)?;
     }
 
+    let mut required_columns = proj_required_columns.clone();
     for expr in &bgp.filters {
         expr_to_columns(expr, &mut required_columns)?;
     }
@@ -183,20 +243,25 @@ fn pushdown_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     }
 
     // Implicit join keys (columns shared across patterns)
-    let mut column_counts = HashMap::new();
+    let mut column_counts: HashMap<
+        (Option<&datafusion::common::TableReference>, &str),
+        usize,
+    > = HashMap::new();
     for pattern in &bgp.patterns {
-        for col in pattern.schema().columns() {
-            *column_counts.entry(col).or_insert(0) += 1;
+        for (qualifier, field) in pattern.schema().iter() {
+            let key = (qualifier, field.name().as_str());
+            *column_counts.entry(key).or_insert(0) += 1;
         }
     }
-    for (col, count) in column_counts {
+    for ((qualifier, name), count) in column_counts {
         if count > 1 {
-            required_columns.insert(col);
+            required_columns
+                .insert(datafusion::common::Column::new(qualifier.cloned(), name));
         }
     }
 
     // 2. Push down to QuadPatternNodes
-    let mut new_patterns = Vec::new();
+    let mut new_patterns = Vec::with_capacity(bgp.patterns.len());
     let mut patterns_changed = false;
 
     for pattern in &bgp.patterns {
@@ -204,8 +269,12 @@ fn pushdown_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
             if let Some(quad_pattern) = node.as_any().downcast_ref::<QuadPatternNode>() {
                 let mut projection_indices = Vec::new();
                 let schema = quad_pattern.schema();
-                for (i, col) in schema.columns().into_iter().enumerate() {
-                    if required_columns.contains(&col) {
+                for (i, (qualifier, field)) in schema.iter().enumerate() {
+                    let is_required = required_columns.iter().any(|c| {
+                        c.name == field.name().as_str()
+                            && c.relation.as_ref() == qualifier
+                    });
+                    if is_required {
                         projection_indices.push(i);
                     }
                 }
@@ -281,6 +350,78 @@ fn pushdown_projection(plan: &LogicalPlan) -> DFResult<Option<LogicalPlan>> {
     Ok(None)
 }
 
+/// Pushes a [LogicalPlan::Projection] into a standalone [QuadPatternNode].
+///
+/// Simple column projections (including the empty projection created for `COUNT(*)`) whose output
+/// schema matches the projected [QuadPatternNode] are absorbed completely. Complex projections
+/// narrow the [QuadPatternNode] to the columns referenced by the projection expressions.
+fn pushdown_projection_into_quad_pattern(
+    projection: &datafusion::logical_expr::Projection,
+    quad_pattern: &QuadPatternNode,
+) -> DFResult<Option<LogicalPlan>> {
+    let schema = quad_pattern.schema();
+
+    // 1. Try absorbing a simple column projection (including empty `[]` for `COUNT(*)`).
+    let mut absorb_indices = Vec::with_capacity(projection.expr.len());
+    let mut seen = HashSet::with_capacity(projection.expr.len());
+    let mut can_absorb = true;
+    for expr in &projection.expr {
+        if let Expr::Column(col) = expr
+            && let Ok(idx) = schema.index_of_column(col)
+            && seen.insert(idx)
+        {
+            absorb_indices.push(idx);
+        } else {
+            can_absorb = false;
+            break;
+        }
+    }
+    if can_absorb {
+        let is_identity = quad_pattern.projection.is_none()
+            && absorb_indices.iter().copied().eq(0..schema.fields().len());
+        let new_quad_pattern = if is_identity {
+            quad_pattern.clone()
+        } else {
+            quad_pattern.with_projection(absorb_indices)?
+        };
+        if new_quad_pattern.schema().as_ref() == projection.schema.as_ref() {
+            return Ok(Some(LogicalPlan::Extension(Extension {
+                node: Arc::new(new_quad_pattern),
+            })));
+        }
+    }
+
+    // 2. Otherwise narrow the QuadPatternNode to the columns required by the projection.
+    let mut required_columns = HashSet::new();
+    for expr in &projection.expr {
+        expr_to_columns(expr, &mut required_columns)?;
+    }
+
+    let mut projection_indices = Vec::new();
+    for (i, (qualifier, field)) in schema.iter().enumerate() {
+        let is_required = required_columns
+            .iter()
+            .any(|c| c.name == field.name().as_str() && c.relation.as_ref() == qualifier);
+        if is_required {
+            projection_indices.push(i);
+        }
+    }
+
+    if projection_indices.len() < schema.fields().len() {
+        let new_quad_pattern = quad_pattern.with_projection(projection_indices)?;
+        return Ok(Some(LogicalPlan::Projection(
+            datafusion::logical_expr::Projection::try_new(
+                projection.expr.clone(),
+                Arc::new(LogicalPlan::Extension(Extension {
+                    node: Arc::new(new_quad_pattern),
+                })),
+            )?,
+        )));
+    }
+
+    Ok(None)
+}
+
 /// Helper function to check if an expression contains a subquery.
 fn contains_subquery(expr: &Expr) -> bool {
     let mut has_subquery = false;
@@ -296,4 +437,83 @@ fn contains_subquery(expr: &Expr) -> bool {
     })
     .unwrap();
     has_subquery
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ActiveGraph;
+    use datafusion::logical_expr::{Projection, col};
+    use datafusion::optimizer::OptimizerContext;
+    use rdf_fusion_common::{TriplePattern, Variable};
+    use rdf_fusion_encoding::QuadStorageEncoding;
+
+    fn spo_plan() -> LogicalPlan {
+        let node = QuadPatternNode::new(
+            QuadStorageEncoding::PlainTerm,
+            ActiveGraph::DefaultGraph,
+            None,
+            TriplePattern {
+                subject: Variable::new_unchecked("s").into(),
+                predicate: Variable::new_unchecked("p").into(),
+                object: Variable::new_unchecked("o").into(),
+            },
+        );
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        })
+    }
+
+    #[test]
+    fn absorbs_empty_projection_into_quad_pattern() {
+        let plan = LogicalPlan::Projection(
+            Projection::try_new(vec![], Arc::new(spo_plan())).unwrap(),
+        );
+        let rewritten = BgpPushdownRule
+            .rewrite(plan, &OptimizerContext::new())
+            .unwrap();
+        assert!(rewritten.transformed);
+        let LogicalPlan::Extension(Extension { node }) = rewritten.data else {
+            panic!("expected QuadPatternNode");
+        };
+        let quad = node.as_any().downcast_ref::<QuadPatternNode>().unwrap();
+        assert_eq!(quad.projection, Some(vec![]));
+        assert!(quad.schema().fields().is_empty());
+    }
+
+    #[test]
+    fn absorbs_reordered_column_projection_into_quad_pattern() {
+        let plan = LogicalPlan::Projection(
+            Projection::try_new(vec![col("o"), col("s")], Arc::new(spo_plan())).unwrap(),
+        );
+        let rewritten = BgpPushdownRule
+            .rewrite(plan, &OptimizerContext::new())
+            .unwrap();
+        assert!(rewritten.transformed);
+        let LogicalPlan::Extension(Extension { node }) = rewritten.data else {
+            panic!("expected QuadPatternNode");
+        };
+        let quad = node.as_any().downcast_ref::<QuadPatternNode>().unwrap();
+        assert_eq!(quad.projection, Some(vec![2, 0]));
+    }
+
+    #[test]
+    fn narrows_quad_pattern_under_aliased_projection() {
+        let plan = LogicalPlan::Projection(
+            Projection::try_new(vec![col("p").alias("pred")], Arc::new(spo_plan()))
+                .unwrap(),
+        );
+        let rewritten = BgpPushdownRule
+            .rewrite(plan, &OptimizerContext::new())
+            .unwrap();
+        assert!(rewritten.transformed);
+        let LogicalPlan::Projection(proj) = rewritten.data else {
+            panic!("expected Projection to remain for alias");
+        };
+        let LogicalPlan::Extension(Extension { node }) = proj.input.as_ref() else {
+            panic!("expected QuadPatternNode below Projection");
+        };
+        let quad = node.as_any().downcast_ref::<QuadPatternNode>().unwrap();
+        assert_eq!(quad.projection, Some(vec![1]));
+    }
 }
