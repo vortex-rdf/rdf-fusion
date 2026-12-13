@@ -13,8 +13,8 @@ pub(crate) struct PendingTerms {
     encoded: Vec<u8>,
     /// The id of each term and the start of its encoding in `encoded`, in insertion order.
     entries: Vec<(i64, usize)>,
-    /// The ids of the pending terms, by the hash of the term.
-    by_hash: HashMap<TermHash, i64>,
+    /// The index in `entries` of the pending terms, by the hash of the term.
+    by_hash: HashMap<TermHash, usize>,
 }
 
 impl PendingTerms {
@@ -23,9 +23,19 @@ impl PendingTerms {
         self.entries.len()
     }
 
-    /// Returns the id of the pending term with the given hash.
-    pub fn get_by_hash(&self, hash: &TermHash) -> Option<i64> {
-        self.by_hash.get(hash).copied()
+    /// Returns the id and the encoding of the pending term with the given hash.
+    pub fn get_by_hash(&self, hash: &TermHash) -> Option<(i64, &[u8])> {
+        self.by_hash.get(hash).map(|index| self.entry(*index))
+    }
+
+    /// Returns the id and the encoding of the term at `index` in `entries`.
+    fn entry(&self, index: usize) -> (i64, &[u8]) {
+        let (id, start) = self.entries[index];
+        let end = self
+            .entries
+            .get(index + 1)
+            .map_or(self.encoded.len(), |(_, next)| *next);
+        (id, &self.encoded[start..end])
     }
 
     /// Reserves capacity for `additional` terms.
@@ -36,29 +46,23 @@ impl PendingTerms {
 
     /// Adds a term whose hash is already known.
     pub fn push_with_hash(&mut self, id: i64, hash: TermHash, term: &RedbTerm<'_>) {
+        self.by_hash.insert(hash, self.entries.len());
         self.entries.push((id, self.encoded.len()));
         term.encode_into(&mut self.encoded);
-        self.by_hash.insert(hash, id);
     }
 
     /// Adds a term.
     pub fn push(&mut self, id: i64, term: &RedbTerm<'_>) {
         let start = self.encoded.len();
-        self.entries.push((id, start));
         term.encode_into(&mut self.encoded);
         let hash = TermHash::of_encoded(&self.encoded[start..]);
-        self.by_hash.insert(hash, id);
+        self.by_hash.insert(hash, self.entries.len());
+        self.entries.push((id, start));
     }
 
     /// Returns the pending terms with their encoding, in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (i64, &[u8])> {
-        self.entries.iter().enumerate().map(|(index, (id, start))| {
-            let end = self
-                .entries
-                .get(index + 1)
-                .map_or(self.encoded.len(), |(_, next)| *next);
-            (*id, &self.encoded[*start..end])
-        })
+        (0..self.entries.len()).map(|index| self.entry(index))
     }
 
     /// Returns the pending terms with their decoded representation, in insertion order.
@@ -114,8 +118,10 @@ mod tests {
             vec![(5, term("a")), (2, term("b")), (5, term("c"))]
         );
         assert_eq!(
-            pending.get_by_hash(&TermHash::of_term(&term("b"), &mut Vec::new())),
-            Some(2)
+            pending
+                .get_by_hash(&TermHash::of_term(&term("b"), &mut Vec::new()))
+                .map(|(id, encoded)| (id, RedbTerm::from_bytes(encoded))),
+            Some((2, term("b")))
         );
         assert_eq!(
             pending.get_by_hash(&TermHash::of_term(&term("x"), &mut Vec::new())),

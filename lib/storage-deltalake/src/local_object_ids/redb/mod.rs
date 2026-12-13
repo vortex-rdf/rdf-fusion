@@ -98,8 +98,9 @@ impl TermLocation {
 /// A 128-bit hash (XXH3) of an encoded term, used as the fixed-width key of `term_to_id`.
 ///
 /// The bytes are big-endian, such that comparing the raw bytes is equivalent to comparing the
-/// hashes as numbers. The probability of a collision is negligible (about 10^-23 for 10^8 terms),
-/// so distinct terms are assumed to have distinct hashes.
+/// hashes as numbers. The probability of a collision is negligible (about 10^-23 for 10^8 terms).
+/// Still, a hash match is verified by comparing the terms. Of two terms with the same hash, only
+/// the first can be stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TermHash([u8; 16]);
 

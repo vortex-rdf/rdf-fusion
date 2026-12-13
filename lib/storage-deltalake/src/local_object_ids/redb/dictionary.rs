@@ -64,6 +64,60 @@ impl DictionaryStorage {
                 LocalObjectIdError::Corruption(format!("Unknown term block {block_id}"))
             })
     }
+
+    /// Reads the encoded terms of the stored `ids` into `arena`. Returns the range of each term in
+    /// `arena`, in the order of `ids`.
+    ///
+    /// The terms are read in the order of their location, such that every block is decompressed
+    /// at most once.
+    fn read_encoded_terms(
+        &self,
+        id_to_term_table: &impl ReadableTable<i64, u64>,
+        ids: &[i64],
+        arena: &mut Vec<u8>,
+    ) -> Result<Vec<(usize, usize)>, LocalObjectIdError> {
+        let mut locations = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            let location = id_to_term_table
+                .get(id)?
+                .ok_or(LocalObjectIdError::NotFound(*id))?
+                .value();
+            locations.push((TermLocation::unpack(location), index));
+        }
+        locations.sort_unstable();
+
+        let mut ranges = vec![(0, 0); ids.len()];
+        let mut stored_scratch = Vec::new();
+        let mut block = Vec::new();
+        let mut current_block = None;
+        for (location, index) in locations {
+            if current_block != Some(location.block_id) {
+                let entry = self.block_entry(location.block_id)?;
+                self.blocks
+                    .with_block(entry, &mut stored_scratch, |stored| {
+                        decompress_block(stored, &mut block)
+                    })?;
+                current_block = Some(location.block_id);
+            }
+            let start = arena.len();
+            arena.extend_from_slice(block_slot(&block, location.slot)?);
+            ranges[index] = (start, arena.len());
+        }
+        Ok(ranges)
+    }
+}
+
+/// Returns an error if the encoded terms differ, i.e., if two distinct terms have the same
+/// [`TermHash`].
+fn ensure_same_term(expected: &[u8], actual: &[u8]) -> Result<(), LocalObjectIdError> {
+    if expected == actual {
+        return Ok(());
+    }
+    Err(LocalObjectIdError::Storage(format!(
+        "The terms {:?} and {:?} have the same hash and cannot both be stored in the local dictionary.",
+        RedbTerm::from_bytes(expected),
+        RedbTerm::from_bytes(actual),
+    )))
 }
 
 /// A [`LocalObjectIdDictionary`] backed by redb and a file of compressed term blocks.
@@ -271,37 +325,15 @@ impl RedbObjectIdDictionarySnapshot {
 
         // Encoded terms of the missing ids. `ranges[i]` is the range of `missing[i]` in `arena`.
         let mut arena = Vec::new();
-        let mut ranges = vec![(0, 0); missing.len()];
+        let mut ranges = Vec::new();
         if !missing.is_empty() {
             let read_txn = self.storage.db.begin_read()?;
             let id_to_term_table = read_txn.open_table(ID_TO_TERM_TABLE)?;
-            let mut locations = Vec::with_capacity(missing.len());
-            for (index, id) in missing.iter().enumerate() {
-                let location = id_to_term_table
-                    .get(id)?
-                    .ok_or(LocalObjectIdError::NotFound(*id))?
-                    .value();
-                locations.push((TermLocation::unpack(location), index));
-            }
-            locations.sort_unstable();
-
-            let mut stored_scratch = Vec::new();
-            let mut block = Vec::new();
-            let mut current_block = None;
-            for (location, index) in locations {
-                if current_block != Some(location.block_id) {
-                    let entry = self.storage.block_entry(location.block_id)?;
-                    self.storage.blocks.with_block(
-                        entry,
-                        &mut stored_scratch,
-                        |stored| decompress_block(stored, &mut block),
-                    )?;
-                    current_block = Some(location.block_id);
-                }
-                let start = arena.len();
-                arena.extend_from_slice(block_slot(&block, location.slot)?);
-                ranges[index] = (start, arena.len());
-            }
+            ranges = self.storage.read_encoded_terms(
+                &id_to_term_table,
+                &missing,
+                &mut arena,
+            )?;
 
             if let Some(cache) = &self.cache {
                 for (id, (start, end)) in missing.iter().zip(&ranges) {
@@ -409,12 +441,22 @@ impl LocalObjectIdDictionarySnapshot for RedbObjectIdDictionarySnapshot {
             return Ok(Some(id));
         }
 
-        let hash = TermHash::of_term(&redb_term, &mut Vec::new());
+        let mut encoded = Vec::new();
+        let hash = TermHash::of_term(&redb_term, &mut encoded);
         let id = self
             .read(move |this| {
                 let read_txn = this.storage.db.begin_read()?;
                 let term_to_id_table = read_txn.open_table(TERM_TO_ID_TABLE)?;
-                Ok(term_to_id_table.get(hash)?.map(|g| g.value()))
+                let Some(id) = term_to_id_table.get(hash)?.map(|g| g.value()) else {
+                    return Ok(None);
+                };
+
+                // Another term with the same hash may be stored.
+                let id_to_term_table = read_txn.open_table(ID_TO_TERM_TABLE)?;
+                let mut arena = Vec::new();
+                this.storage
+                    .read_encoded_terms(&id_to_term_table, &[id], &mut arena)?;
+                Ok((arena == encoded).then_some(id))
             })
             .await?;
 
@@ -612,50 +654,66 @@ impl LocalObjectIdTransaction for RedbObjectIdDictionaryTransaction {
             }
         }
 
+        // Assigns `id` to the terms in `group`, after checking that they equal the term `encoded`.
+        let mut assign = |group: &[(TermHash, usize)], id: i64, encoded: &[u8]| {
+            for (_, index) in group {
+                scratch.clear();
+                term_at(&parts, *index).encode_into(&mut scratch);
+                ensure_same_term(encoded, &scratch)?;
+                result[*index] = Some(id);
+            }
+            Ok::<_, LocalObjectIdError>(())
+        };
+
         // Look up the stored terms in hash order, such that the B-tree is traversed in order.
         hashes.sort_unstable();
         let mut unresolved = Vec::new();
         if !hashes.is_empty() {
             let term_to_id_table = self.write_txn.open_table(TERM_TO_ID_TABLE)?;
+            let mut stored = Vec::new();
             for group in hashes.chunk_by(|a, b| a.0 == b.0) {
-                let (hash, first_index) = group[0];
-                let id = match self.pending.get_by_hash(&hash) {
-                    Some(id) => Some(id),
-                    None => {
-                        let id = term_to_id_table.get(hash)?.map(|g| g.value());
-                        if let (Some(id), Some(cache)) = (id, &self.cache) {
-                            let term = term_at(&parts, first_index);
-                            cache.insert(Arc::new(term.as_local_dictionary_term()), id);
-                        }
-                        id
+                if let Some((id, encoded)) = self.pending.get_by_hash(&group[0].0) {
+                    assign(group, id, encoded)?;
+                } else if let Some(id) = term_to_id_table.get(group[0].0)? {
+                    stored.push((id.value(), group));
+                } else {
+                    unresolved.push(group);
+                }
+            }
+
+            // Read the stored terms to rule out hash collisions.
+            if !stored.is_empty() {
+                let id_to_term_table = self.write_txn.open_table(ID_TO_TERM_TABLE)?;
+                let ids = stored.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let mut arena = Vec::new();
+                let ranges = self.storage.read_encoded_terms(
+                    &id_to_term_table,
+                    &ids,
+                    &mut arena,
+                )?;
+                for ((id, group), (start, end)) in stored.into_iter().zip(ranges) {
+                    let encoded = &arena[start..end];
+                    assign(group, id, encoded)?;
+                    if let Some(cache) = &self.cache {
+                        let term = RedbTerm::from_bytes(encoded);
+                        cache.insert(Arc::new(term.as_local_dictionary_term()), id);
                     }
-                };
-                match id {
-                    Some(id) => group.iter().for_each(|(_, i)| result[*i] = Some(id)),
-                    None => unresolved.extend_from_slice(group),
                 }
             }
         }
 
         // Assign new ids in the order of the array.
-        unresolved.sort_unstable_by_key(|(_, index)| *index);
-        for (hash, index) in unresolved {
-            let id = match self.pending.get_by_hash(&hash) {
-                Some(id) => id,
-                None => {
-                    let next_id = self.claimed_ids.acquire_next_id().await?;
-                    self.pending.push_with_hash(
-                        next_id.id,
-                        hash,
-                        &term_at(&parts, index),
-                    );
-                    if next_id.newly_claimed.is_some() {
-                        self.reset_state_on_conflict = next_id.newly_claimed;
-                    }
-                    next_id.id
-                }
-            };
-            result[index] = Some(id);
+        unresolved.sort_unstable_by_key(|group| group[0].1);
+        for group in unresolved {
+            let (hash, index) = group[0];
+            let next_id = self.claimed_ids.acquire_next_id().await?;
+            self.pending
+                .push_with_hash(next_id.id, hash, &term_at(&parts, index));
+            if next_id.newly_claimed.is_some() {
+                self.reset_state_on_conflict = next_id.newly_claimed;
+            }
+            let (_, encoded) = self.pending.get_by_hash(&hash).expect("term was added");
+            assign(group, next_id.id, encoded)?;
         }
 
         Ok(Int64Array::from(result))
