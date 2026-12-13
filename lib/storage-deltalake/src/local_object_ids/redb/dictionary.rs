@@ -25,7 +25,7 @@ use rdf_fusion_encoding::plain_term::{
 };
 use redb::{
     CursorError, Database, Durability, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, Table, Value, WriteTransaction,
+    ReadableTableMetadata, Table, TableHandle, Value, WriteTransaction,
 };
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -95,26 +95,24 @@ impl RedbLocalObjectIdDictionary {
         claimer: Option<Arc<dyn ObjectIdClaimer>>,
     ) -> Result<Self, LocalObjectIdError> {
         let write_txn = db.begin_write()?;
+        let is_new = write_txn.list_tables()?.next().is_none();
         let (committed_len, block_directory) = {
+            if !is_new && !has_table(&write_txn, METADATA_TABLE)? {
+                return Err(LocalObjectIdError::Corruption(
+                    "The local object id dictionary has no metadata table.".to_owned(),
+                ));
+            }
             let mut metadata_table = write_txn.open_table(METADATA_TABLE)?;
+            if is_new {
+                metadata_table.insert(FORMAT_VERSION_KEY, FORMAT_VERSION)?;
+            }
             let format_version = metadata_table
                 .get(FORMAT_VERSION_KEY)?
                 .map(|v| v.value().to_owned());
-            match format_version {
-                Some(version) if version == FORMAT_VERSION => {}
-                Some(version) => {
-                    return Err(LocalObjectIdError::Corruption(format!(
-                        "Unsupported local object id dictionary format version '{version}' (expected '{FORMAT_VERSION}')."
-                    )));
-                }
-                None if metadata_table.is_empty()? => {
-                    metadata_table.insert(FORMAT_VERSION_KEY, FORMAT_VERSION)?;
-                }
-                None => {
-                    return Err(LocalObjectIdError::Corruption(
-                        "The local object id dictionary uses an old storage format. Delete it to rebuild it from the global dictionary.".to_owned(),
-                    ));
-                }
+            if format_version.as_deref() != Some(FORMAT_VERSION) {
+                return Err(LocalObjectIdError::Corruption(format!(
+                    "Unsupported local object id dictionary format version {format_version:?} (expected '{FORMAT_VERSION}')."
+                )));
             }
             let committed_len =
                 read_metadata_number::<u64>(&metadata_table, TERMS_LEN_KEY)?.unwrap_or(0);
@@ -166,6 +164,27 @@ impl RedbLocalObjectIdDictionary {
             cache,
         })
     }
+}
+
+/// Returns whether `db` contains a dictionary in the format before [`FORMAT_VERSION`] 2, which had
+/// no format version. Such a dictionary must be deleted and rebuilt from the global dictionary.
+pub(crate) fn is_legacy_format(db: &Database) -> Result<bool, LocalObjectIdError> {
+    let read_txn = db.begin_read()?;
+    let has_metadata = read_txn
+        .list_tables()?
+        .any(|table| table.name() == METADATA_TABLE.name());
+    if !has_metadata {
+        return Ok(false);
+    }
+    let metadata_table = read_txn.open_table(METADATA_TABLE)?;
+    Ok(metadata_table.get(FORMAT_VERSION_KEY)?.is_none())
+}
+
+fn has_table(
+    write_txn: &WriteTransaction,
+    table: impl TableHandle,
+) -> Result<bool, LocalObjectIdError> {
+    Ok(write_txn.list_tables()?.any(|t| t.name() == table.name()))
 }
 
 #[async_trait]
@@ -984,5 +1003,87 @@ mod tests {
         let snapshot = dictionary.snapshot().await.unwrap();
         assert_eq!(snapshot.len().await.unwrap(), 12);
         assert_resolves(&dictionary, &global_ids, &global_terms).await;
+    }
+
+    #[tokio::test]
+    async fn encode_existing_and_duplicate_terms() {
+        let dictionary = open(None, false);
+        let array = terms((0..100).chain(0..100));
+        let ids = encode(&dictionary, &array, true).await;
+        assert_eq!(ids.slice(0, 100), ids.slice(100, 100));
+
+        // The stored terms are found, also by `get_id_by_term`.
+        let mut txn = dictionary.transaction().await.unwrap();
+        assert_eq!(txn.encode_array(&array).await.unwrap(), ids);
+        txn.abort().await.unwrap();
+        let snapshot = dictionary.snapshot().await.unwrap();
+        let term = array.try_as_scalar(5).unwrap();
+        assert_eq!(
+            snapshot.get_id_by_term(&term).await.unwrap(),
+            Some(ids.value(5))
+        );
+        let missing = terms([1000]).try_as_scalar(0).unwrap();
+        assert_eq!(snapshot.get_id_by_term(&missing).await.unwrap(), None);
+    }
+
+    /// Creates a database with the tables of the first storage format, which had no format version.
+    fn create_legacy_database(path: &Path, synced_version: Option<&str>) {
+        const LEGACY_ID_TO_TERM: redb::TableDefinition<i64, &[u8]> =
+            redb::TableDefinition::new("id_to_term");
+        std::fs::create_dir_all(path).unwrap();
+        let db = Database::create(path.join(super::super::builder::DICTIONARY_DB_FILE))
+            .unwrap();
+        let write_txn = db.begin_write().unwrap();
+        {
+            let mut id_to_term = write_txn.open_table(LEGACY_ID_TO_TERM).unwrap();
+            id_to_term.insert(1, b"term".as_slice()).unwrap();
+            let mut metadata = write_txn.open_table(METADATA_TABLE).unwrap();
+            if let Some(version) = synced_version {
+                metadata.insert(SYNCED_VERSION_KEY, version).unwrap();
+            }
+        }
+        write_txn.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_dictionary_is_recreated() {
+        for synced_version in [Some("3"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dictionary");
+            create_legacy_database(&path, synced_version);
+
+            let dictionary = open(Some(&path), false);
+            let snapshot = dictionary.snapshot().await.unwrap();
+            assert!(snapshot.is_empty().await.unwrap());
+            assert_eq!(snapshot.get_synced_version().await.unwrap(), None);
+
+            let array = terms(0..10);
+            let ids = encode(&dictionary, &array, true).await;
+            assert_resolves(&dictionary, &ids, &array).await;
+        }
+    }
+
+    #[test]
+    fn dictionary_without_metadata_table_is_rejected() {
+        const OTHER: redb::TableDefinition<i64, i64> =
+            redb::TableDefinition::new("other");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dictionary");
+        std::fs::create_dir_all(&path).unwrap();
+        {
+            let db =
+                Database::create(path.join(super::super::builder::DICTIONARY_DB_FILE))
+                    .unwrap();
+            let write_txn = db.begin_write().unwrap();
+            write_txn.open_table(OTHER).unwrap().insert(1, 2).unwrap();
+            write_txn.commit().unwrap();
+        }
+
+        let error = LocalDictionaryBuilder::new_on_disk(&path)
+            .finish()
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("no metadata table"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
     }
 }

@@ -1,11 +1,11 @@
 use crate::local_object_ids::redb::blocks::DEFAULT_TARGET_BLOCK_SIZE;
 use crate::local_object_ids::redb::cache::RedbObjectIdCache;
-use crate::local_object_ids::redb::dictionary::BlockStorageConfig;
+use crate::local_object_ids::redb::dictionary::{BlockStorageConfig, is_legacy_format};
 use crate::local_object_ids::{
     LocalObjectIdError, ObjectIdClaimer, RedbLocalObjectIdDictionary,
 };
-use redb::Database;
 use redb::backends::InMemoryBackend;
+use redb::{Builder, Database};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,27 +98,21 @@ impl LocalDictionaryBuilder {
 
     /// Creates the [`RedbLocalObjectIdDictionary`].
     pub fn finish(self) -> Result<RedbLocalObjectIdDictionary, LocalObjectIdError> {
-        let storage_error =
-            |e: &dyn std::fmt::Display| LocalObjectIdError::Storage(e.to_string());
-
         let mut builder = Database::builder();
         builder.set_cache_size(self.redb_cache_size);
-        let (database, blocks) = match self.backend {
+        let (database, blocks, path) = match self.backend {
             Backend::InMemory => (
                 builder
                     .create_with_backend(InMemoryBackend::new())
-                    .map_err(|e| storage_error(&e))?,
+                    .map_err(|e| LocalObjectIdError::Storage(e.to_string()))?,
                 BlockStorageConfig::Memory,
+                None,
             ),
-            Backend::OnDisk(path) => {
-                std::fs::create_dir_all(&path).map_err(|e| storage_error(&e))?;
-                (
-                    builder
-                        .create(path.join(DICTIONARY_DB_FILE))
-                        .map_err(|e| storage_error(&e))?,
-                    BlockStorageConfig::File(path.join(TERMS_FILE)),
-                )
-            }
+            Backend::OnDisk(path) => (
+                open_on_disk(&builder, &path)?,
+                BlockStorageConfig::File(path.join(TERMS_FILE)),
+                Some(path),
+            ),
         };
 
         let cache = self.cache_size.map(RedbObjectIdCache::new);
@@ -129,5 +123,43 @@ impl LocalDictionaryBuilder {
             cache,
             self.claimer,
         )
+        .map_err(|error| match (error, path) {
+            (LocalObjectIdError::Corruption(message), Some(path)) => {
+                LocalObjectIdError::Corruption(format!(
+                    "{message} Delete the local dictionary '{}' to rebuild it from the global dictionary.",
+                    path.display()
+                ))
+            }
+            (error, _) => error,
+        })
     }
+}
+
+/// Opens the database of the dictionary in the directory `path`.
+///
+/// A dictionary in an old storage format is deleted and recreated empty. It is then rebuilt from
+/// the global dictionary.
+fn open_on_disk(builder: &Builder, path: &Path) -> Result<Database, LocalObjectIdError> {
+    let storage_error =
+        |e: &dyn std::fmt::Display| LocalObjectIdError::Storage(e.to_string());
+
+    std::fs::create_dir_all(path).map_err(|e| storage_error(&e))?;
+    let db_path = path.join(DICTIONARY_DB_FILE);
+    let database = builder.create(&db_path).map_err(|e| storage_error(&e))?;
+    if !is_legacy_format(&database)? {
+        return Ok(database);
+    }
+
+    tracing::warn!(
+        "The local dictionary '{}' uses an old storage format. Deleting it to rebuild it from the global dictionary.",
+        path.display()
+    );
+    drop(database);
+    std::fs::remove_file(&db_path).map_err(|e| storage_error(&e))?;
+    match std::fs::remove_file(path.join(TERMS_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(storage_error(&e)),
+    }
+    builder.create(&db_path).map_err(|e| storage_error(&e))
 }
