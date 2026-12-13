@@ -496,7 +496,7 @@ impl RedbObjectIdDictionaryTransaction {
 
         let mut entries = pending.sorted_by_id();
 
-        let (committed_len, new_blocks) = {
+        let (committed_len, next_block_id, new_blocks) = {
             let mut id_to_term_table = write_txn.open_table(ID_TO_TERM_TABLE)?;
             let mut term_to_id_table = write_txn.open_table(TERM_TO_ID_TABLE)?;
             let mut blocks_table = write_txn.open_table(BLOCKS_TABLE)?;
@@ -559,21 +559,24 @@ impl RedbObjectIdDictionaryTransaction {
                 storage.blocks.sync()?;
             }
 
-            (committed_len, new_blocks)
+            (committed_len, next_block_id, new_blocks)
         };
 
-        let mut directory = storage.block_directory.write().expect("poisoned");
-        let directory_len = directory.len();
-        directory.extend(new_blocks.into_iter().map(|(_, entry)| entry));
+        // The new blocks must be in the directory before readers can see the transaction. The lock
+        // is not held during the commit, which may sync to disk: readers cannot reference the new
+        // blocks before the commit anyway. Entries of blocks that were not committed (i.e., from a
+        // failed commit) are replaced, as only one write transaction runs at a time.
+        {
+            let mut directory = storage.block_directory.write().expect("poisoned");
+            directory.truncate(next_block_id as usize);
+            directory.extend(new_blocks.into_iter().map(|(_, entry)| entry));
+        }
         if let Err(error) = write_txn.commit() {
-            // Uncommitted blocks are overwritten by the next transaction.
-            directory.truncate(directory_len);
             tracing::warn!(
                 "Failed to commit local dictionary transaction. Term blocks after {committed_len} are discarded."
             );
             return Err(error.into());
         }
-        drop(directory);
 
         if let Some(cache) = cache {
             for (id, term) in pending.iter_terms() {
