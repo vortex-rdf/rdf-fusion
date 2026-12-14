@@ -18,7 +18,10 @@ rdf-fusion.workspace = true
 datafusion.workspace = true
 url.workspace = true
 console_error_panic_hook.workspace = true
-object_store = { workspace = true, default-features = false, features = [
+# Not inherited: a member cannot turn off the default features of a workspace dependency
+# (an error in edition 2024), and the browser build must not get `fs`, nor `http`'s
+# `aws-lc-rs`, which does not build for wasm.
+object_store = { version = "0.14", default-features = false, features = [
   "http-base",
   "reqwest",
 ] }
