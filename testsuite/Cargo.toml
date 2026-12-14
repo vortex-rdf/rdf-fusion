@@ -27,6 +27,7 @@ tokio.workspace = true
 tempfile.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 url.workspace = true
+vortex-rdf-core.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

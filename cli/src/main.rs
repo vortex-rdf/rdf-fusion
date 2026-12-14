@@ -23,6 +23,7 @@ use rdf_fusion::execution::{
 };
 use rdf_fusion::storage::delta::{DeltaQuadsStorageBuilder, LoadMode};
 use rdf_fusion::storage::parquet::ParquetQuadStorage;
+use rdf_fusion::storage::vortex::{VortexOpenMode, VortexQuadStorage};
 use rdf_fusion::store::Store;
 use rdf_fusion_extensions::storage::QuadStorage;
 use std::env;
@@ -58,6 +59,11 @@ pub async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.storage.vortex_in_memory
+        && !matches!(args.storage.storage_type, cli::QuadStorageType::Vortex)
+    {
+        bail!("--vortex-in-memory only applies to the vortex storage type");
+    }
 
     match &args.command {
         Command::Serve {
@@ -66,7 +72,10 @@ pub async fn main() -> anyhow::Result<()> {
             union_default_graph,
         } => {
             let store = create_store(&args).await?;
-            commands::serve::serve(store, bind, false, *cors, *union_default_graph).await
+            let read_only =
+                matches!(args.storage.storage_type, cli::QuadStorageType::Vortex);
+            commands::serve::serve(store, bind, read_only, *cors, *union_default_graph)
+                .await
         }
         Command::Load { inputs } => {
             let location_str = resolve_location(&args.storage.location)?;
@@ -83,8 +92,9 @@ pub async fn main() -> anyhow::Result<()> {
                     let context_view = context.create_view();
                     let sort_orders =
                         context.options().storage.parquet.sort_orders.clone();
-                    let encoding =
-                        QuadStorageEncodingName::from_str(&args.storage.encoding)?;
+                    let encoding = QuadStorageEncodingName::from_str(
+                        args.storage.encoding_or_default(),
+                    )?;
 
                     commands::load::load(
                         commands::load::LoadCommandType::Parquet {
@@ -107,6 +117,9 @@ pub async fn main() -> anyhow::Result<()> {
                     )
                     .await
                 }
+                cli::QuadStorageType::Vortex => bail!(
+                    "the vortex storage is read-only; build .vortex stores with vortex-rdf's CLI (vortex-rdf-cli serialize --layout dictionary)"
+                ),
             }
         }
         Command::Optimize => {
@@ -157,7 +170,7 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
 
     let runtime_env = build_runtime_env(args, &rdf_fusion_options)?;
 
-    let encoding = QuadStorageEncodingName::from_str(&args.storage.encoding)?;
+    let encoding = QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
 
     let storage: Arc<dyn QuadStorage> = match args.storage.storage_type {
         cli::QuadStorageType::DeltaQuads => {
@@ -189,6 +202,27 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
                     .await
                     .context("Failed to create Parquet storage")?,
             )
+        }
+        cli::QuadStorageType::Vortex => {
+            if !matches!(encoding, QuadStorageEncodingName::ObjectId) {
+                bail!("the vortex storage only supports the object-id encoding");
+            }
+            let Ok(path) = location.to_file_path() else {
+                bail!("the vortex storage needs a local file location");
+            };
+            let mode = if args.storage.vortex_in_memory {
+                VortexOpenMode::InMemory
+            } else {
+                VortexOpenMode::FileBacked
+            };
+            let storage = VortexQuadStorage::open(path, mode)
+                .await
+                .context("Failed to open the vortex store")?;
+            let storage = match vortex_min_rows_per_partition()? {
+                Some(rows) => storage.with_min_rows_per_partition(rows),
+                None => storage,
+            };
+            Arc::new(storage)
         }
     };
 
@@ -293,7 +327,7 @@ async fn create_context_for_parquet_load(
         .options_mut()
         .extensions
         .insert(rdf_fusion_options.clone());
-    let encoding = QuadStorageEncodingName::from_str(&args.storage.encoding)?;
+    let encoding = QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
 
     if matches!(encoding, QuadStorageEncodingName::ObjectId) {
         bail!("ObjectId encoding is not supported for Parquet storage");
@@ -406,7 +440,8 @@ fn storage_cache_memory(
         .context("Invalid object store URL")?;
     let memory = match args.storage.storage_type {
         cli::QuadStorageType::DeltaQuads => {
-            let encoding = QuadStorageEncodingName::from_str(&args.storage.encoding)?;
+            let encoding =
+                QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
             let object_id_cache = match encoding {
                 QuadStorageEncodingName::ObjectId => {
                     options.storage.delta.object_id_cache_memory()
@@ -421,6 +456,9 @@ fn storage_cache_memory(
             object_id_cache + block_cache
         }
         cli::QuadStorageType::Parquet => options.storage.parquet.data_cache_memory(),
+        // The vortex storage caps its cache of decoded terms by count, not by memory, so it has
+        // no memory to reserve here.
+        cli::QuadStorageType::Vortex => 0,
     };
     Ok(memory)
 }
@@ -579,6 +617,28 @@ fn register_s3_store(
     }
 
     Ok(())
+}
+
+/// The environment variable that sets the fewest rows of a vortex scan partition.
+const VORTEX_MIN_ROWS_PER_PARTITION: &str = "RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION";
+
+/// The positive integer in [`VORTEX_MIN_ROWS_PER_PARTITION`], if the variable is set.
+fn vortex_min_rows_per_partition() -> anyhow::Result<Option<NonZeroUsize>> {
+    match env::var(VORTEX_MIN_ROWS_PER_PARTITION) {
+        Ok(value) => value
+            .trim()
+            .parse::<NonZeroUsize>()
+            .map(Some)
+            .with_context(|| {
+                format!(
+                    "{VORTEX_MIN_ROWS_PER_PARTITION} must be a positive integer, got '{value}'"
+                )
+            }),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => {
+            Err(error).context(format!("Cannot read {VORTEX_MIN_ROWS_PER_PARTITION}"))
+        }
+    }
 }
 
 #[cfg(test)]

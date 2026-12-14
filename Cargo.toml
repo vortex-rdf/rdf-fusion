@@ -15,6 +15,7 @@ members = [
   "lib/storage",
   "lib/storage-deltalake",
   "lib/storage-parquet",
+  "lib/storage-vortex",
   "lib/rdf-fusion",
   "lib/web",
   "lib/wasm",
@@ -63,6 +64,11 @@ url = "2.5"
 uuid = "1.29"
 quick_cache = "0.7"
 redb = "5.0"
+vortex-rdf-core = "0.15"
+# Without its `arrow` feature: Vortex builds against a newer arrow major than
+# the DataFusion release here (deltalake pins it), so code buffers reach arrow
+# as `bytes::Bytes`, a type both sides share (see storage-vortex's convert.rs).
+vortex-buffer = "0.97"
 
 # DataFusion and Related Dependencies (we try to keep them in-sync with DataFusion)
 foldhash = "0.2"
@@ -137,6 +143,7 @@ rdf-fusion-physical = { version = "=0.4.0-dev", path = "lib/physical" }
 rdf-fusion-storage = { version = "=0.4.0-dev", path = "lib/storage" }
 rdf-fusion-storage-deltalake = { version = "=0.4.0-dev", path = "lib/storage-deltalake" }
 rdf-fusion-storage-parquet = { version = "=0.4.0-dev", path = "lib/storage-parquet" }
+rdf-fusion-storage-vortex = { version = "=0.4.0-dev", path = "lib/storage-vortex" }
 rdf-fusion-sparql-parser = { version = "=0.4.0-dev", path = "lib/sparql-parser" }
 rdf-fusion = { version = "=0.4.0-dev", path = "lib/rdf-fusion" }
 rdf-fusion-web = { version = "=0.4.0-dev", path = "lib/web" }
@@ -247,3 +254,7 @@ unused_qualifications = "deny"
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
+
+[patch.crates-io]
+vortex-rdf-core = { path = "../vortex-rdf/core" }
+vortex-rdf-encoded-search = { path = "../vortex-rdf/encoded-search" }

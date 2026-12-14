@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "database"]
 repository.workspace = true
 description = "RDF Fusion CLI tool and SPARQL HTTP server"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 
 [[bin]]
 name = "rdf-fusion"
@@ -53,8 +53,11 @@ workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+futures.workspace = true
 insta.workspace = true
+oxrdfio.workspace = true
 tempfile.workspace = true
+vortex-rdf-core.workspace = true
 
 [features]
 perf-debugging = ["console-subscriber"]

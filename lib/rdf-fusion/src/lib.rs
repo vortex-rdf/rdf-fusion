@@ -446,6 +446,11 @@ pub mod storage {
     pub mod delta {
         pub use rdf_fusion_storage_deltalake::*;
     }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub mod vortex {
+        pub use rdf_fusion_storage_vortex::*;
+    }
 }
 
 pub mod sparql_parser {
