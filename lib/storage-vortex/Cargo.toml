@@ -6,7 +6,7 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 edition.workspace = true
-rust-version = "1.95"
+rust-version.workspace = true
 description = "Read-only quad storage over vortex-rdf stores for RDF Fusion"
 
 [dependencies]
@@ -20,7 +20,7 @@ rdf-fusion-extensions.workspace = true
 rdf-fusion-logical.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-vortex-buffer.workspace = true
+vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-rdf-core.workspace = true
 
 [dev-dependencies]
