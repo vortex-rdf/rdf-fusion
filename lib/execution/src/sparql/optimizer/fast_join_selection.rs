@@ -1,12 +1,13 @@
+use datafusion::common::JoinType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, Statistics};
 use datafusion::physical_optimizer::join_selection::JoinSelection;
-use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
+use datafusion::physical_optimizer::optimizer::{
+    ConfigOnlyContext, with_statistics_context,
+};
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
-use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use rdf_fusion_common::DFResult;
@@ -49,36 +50,27 @@ impl FastJoinSelection {
         plan: Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let config = context.config_options();
-        let mut default_registry = None;
-        let registry = if config.optimizer.use_statistics_registry {
-            Some(context.statistics_registry().unwrap_or_else(|| {
-                default_registry
-                    .insert(StatisticsRegistry::default_with_builtin_providers())
-            }))
-        } else {
-            None
-        };
-
-        plan.transform_up(|node| {
-            if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
-                && is_swappable_non_inner(hash_join.join_type())
-                // Null-aware anti joins have specific side requirements.
-                && !hash_join.null_aware
-                && is_left_larger(hash_join.left(), hash_join.right(), registry)?
-            {
-                let mode = *hash_join.partition_mode();
-                return Ok(Transformed::yes(hash_join.swap_inputs(mode)?));
-            }
-            if let Some(nl_join) = node.downcast_ref::<NestedLoopJoinExec>()
-                && is_swappable_non_inner(nl_join.join_type())
-                && is_left_larger(nl_join.left(), nl_join.right(), registry)?
-            {
-                return Ok(Transformed::yes(nl_join.swap_inputs()?));
-            }
-            Ok(Transformed::no(node))
+        with_statistics_context(context, |stats_ctx| {
+            plan.transform_up(|node| {
+                if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
+                    && is_swappable_non_inner(hash_join.join_type())
+                    // Null-aware anti joins have specific side requirements.
+                    && !hash_join.null_aware
+                    && is_left_larger(hash_join.left(), hash_join.right(), stats_ctx)?
+                {
+                    let mode = *hash_join.partition_mode();
+                    return Ok(Transformed::yes(hash_join.swap_inputs(mode)?));
+                }
+                if let Some(nl_join) = node.downcast_ref::<NestedLoopJoinExec>()
+                    && is_swappable_non_inner(nl_join.join_type())
+                    && is_left_larger(nl_join.left(), nl_join.right(), stats_ctx)?
+                {
+                    return Ok(Transformed::yes(nl_join.swap_inputs()?));
+                }
+                Ok(Transformed::no(node))
+            })
+            .map(|transformed| transformed.data)
         })
-        .map(|transformed| transformed.data)
     }
 
     fn classify(
@@ -122,10 +114,11 @@ fn is_swappable_non_inner(join_type: &JoinType) -> bool {
 fn is_left_larger(
     left: &Arc<dyn ExecutionPlan>,
     right: &Arc<dyn ExecutionPlan>,
-    registry: Option<&StatisticsRegistry>,
+    stats_ctx: &StatisticsContext,
 ) -> DFResult<bool> {
-    let left = statistics(left.as_ref(), registry)?;
-    let right = statistics(right.as_ref(), registry)?;
+    let args = StatisticsArgs::new();
+    let left = stats_ctx.compute_arc(left, &args)?;
+    let right = stats_ctx.compute_arc(right, &args)?;
     Ok(
         match (
             left.total_byte_size.get_value(),
@@ -138,16 +131,6 @@ fn is_left_larger(
             },
         },
     )
-}
-
-fn statistics(
-    plan: &dyn ExecutionPlan,
-    registry: Option<&StatisticsRegistry>,
-) -> DFResult<Arc<Statistics>> {
-    match registry {
-        Some(registry) => Ok(Arc::clone(registry.compute(plan)?.base_arc())),
-        None => StatisticsContext::new().compute(plan, &StatisticsArgs::new()),
-    }
 }
 
 enum JoinAction {

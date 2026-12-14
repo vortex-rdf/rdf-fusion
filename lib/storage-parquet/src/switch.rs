@@ -784,8 +784,8 @@ fn count_file_pages(
             continue;
         }
         let locations = leaf
-            .and_then(|leaf| metadata.offset_index()?.get(rg_idx)?.get(leaf))
-            .map(|offset_index| offset_index.page_locations().as_slice())
+            .and_then(|leaf| metadata.page_index()?.page_locations(rg_idx, leaf))
+            .map(Vec::as_slice)
             .filter(|locations| !locations.is_empty());
         pages += match locations {
             Some(locations) => {

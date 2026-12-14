@@ -10,7 +10,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -116,15 +116,10 @@ impl DeltaStorageQuadTableUpdater {
             SortExec::new(ordering.clone(), plan).with_preserve_partitioning(true),
         ) as Arc<dyn ExecutionPlan>;
 
-        let rules = [
-            Arc::new(EnsureRequirements::new()) as Arc<dyn PhysicalOptimizerRule>,
-            Arc::new(SanityCheckPlan::new()) as Arc<dyn PhysicalOptimizerRule>,
-        ];
         let config = self.state.config_options();
-        let mut rewritten_plan = sorted_plan;
-        for rule in rules {
-            rewritten_plan = rule.optimize(rewritten_plan, config)?;
-        }
+        let mut rewritten_plan =
+            EnsureRequirements::new().optimize(sorted_plan, config)?;
+        check_plan_tree_sanity(&rewritten_plan, &config.optimizer)?;
 
         let should_merge = rewritten_plan
             .properties()

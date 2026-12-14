@@ -18,6 +18,7 @@ use rdf_fusion_encoding::{
 };
 use rdf_fusion_extensions::functions::BuiltinName;
 use std::fmt::{Debug, Formatter};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Implementation of the SPARQL `xsd:int()` cast function.
@@ -214,7 +215,37 @@ impl ScalarUDFImpl for CastNumericSparqlUdf {
                             )
                         }
                         DowncastTypedFamilyArray::String(array) => {
-                            let cast = array.cast(&self.target_type)?;
+                            let cast =
+                                if matches!(self.target_type, DataType::Decimal128(_, _))
+                                {
+                                    let values = array.value_array();
+                                    let languages = array.language_array();
+                                    let mut builder = datafusion::arrow::array::Decimal128Builder::with_capacity(
+                                        values.len(),
+                                    )
+                                    .with_precision_and_scale(
+                                        Decimal::PRECISION,
+                                        Decimal::SCALE,
+                                    )?;
+
+                                    for i in 0..values.len() {
+                                        if values.is_null(i) || languages.is_valid(i) {
+                                            builder.append_null();
+                                        } else if let Ok(decimal) =
+                                            Decimal::from_str(values.value(i).trim())
+                                        {
+                                            builder.append_value(i128::from_be_bytes(
+                                                decimal.to_be_bytes(),
+                                            ));
+                                        } else {
+                                            builder.append_null();
+                                        }
+                                    }
+
+                                    Arc::new(builder.finish()) as ArrayRef
+                                } else {
+                                    array.cast(&self.target_type)?
+                                };
                             encoding.create_array_from_family(
                                 NumericFamilyArray::try_from_primitive(cast)?,
                             )

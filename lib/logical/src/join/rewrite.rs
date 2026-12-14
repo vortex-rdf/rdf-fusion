@@ -361,7 +361,7 @@ fn get_join_keys(node: &SparqlJoinNode) -> (HashSet<String>, HashSet<String>) {
 mod tests {
     use super::*;
     use crate::{RdfFusionLogicalPlanBuilder, RdfFusionLogicalPlanBuilderContext};
-    use datafusion::arrow::datatypes::Field;
+    use datafusion::arrow::datatypes::{Field, Metadata};
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::EmptyRelation;
     use datafusion::logical_expr::Extension;
@@ -440,7 +440,7 @@ mod tests {
                     false,
                 )),
             )],
-            Default::default(),
+            Metadata::default(),
         )
         .unwrap();
 

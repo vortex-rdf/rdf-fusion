@@ -27,7 +27,7 @@ version = "0.4.0-dev"
 authors = ["Tobias Schwarzinger <tobias.schwarzinger@tuwien.ac.at>"]
 license = "Apache-2.0"
 edition = "2024"
-rust-version = "1.94"                                                # Minimum Supported Rust Version (Adopt from DataFusion)
+rust-version = "1.95"                                                # Minimum Supported Rust Version (Adopt from DataFusion)
 repository = "https://codeberg.org/tschwarzinger/rdf-fusion"
 homepage = "https://rdf-fusion.org"
 
@@ -47,7 +47,7 @@ futures = "0.3"
 indexmap = "2.14"
 itertools = "0.15"
 md-5 = "0.11"
-object_store = "0.13"
+object_store = "0.14"
 rand = "0.10"
 regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
@@ -66,12 +66,15 @@ redb = "5.0"
 
 # DataFusion and Related Dependencies (we try to keep them in-sync with DataFusion)
 foldhash = "0.2"
-arrow-string = "59.3"
-datafusion = "55.3"
-datafusion-common = "55.3"
-datafusion-expr = "55.3"
-datafusion-datasource = "55.3"
-deltalake = { version = "1.1", features = ["datafusion", "datafusion-ext"] }
+arrow-string = "60.2"
+datafusion = "56.0"
+datafusion-common = "56.0"
+datafusion-expr = "56.0"
+datafusion-datasource = "56.0"
+deltalake = { git = "https://github.com/delta-io/delta-rs.git", rev = "eb9640199406ad33f3d3d5d8c1d5ef958bf82573", features = [
+  "datafusion",
+  "datafusion-ext",
+] }
 reqwest = { version = "0.13", features = ["stream"] }
 tokio = { version = "1.54", features = ["rt", "sync", "macros"] }
 

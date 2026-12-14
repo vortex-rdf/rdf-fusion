@@ -294,7 +294,7 @@ async fn load_parquet_metadata_for_files(
         .iter()
         .map(|add| add_to_object_meta(&table_path, add))
         .collect::<Result<Vec<_>, _>>()?;
-    ParquetMetadataFetcher::new(state, log_store.root_object_store(None))
+    ParquetMetadataFetcher::new(state, log_store.root_object_store())
         .fetch_footers(&object_metas, max_concurrent_files(state))
         .await
         .map_err(|e| DeltaQuadsStorageError::Other(e.to_string()))?;

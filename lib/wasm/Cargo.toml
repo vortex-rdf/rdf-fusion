@@ -18,7 +18,10 @@ rdf-fusion.workspace = true
 datafusion.workspace = true
 url.workspace = true
 console_error_panic_hook.workspace = true
-object_store = { workspace = true, features = ["http"] }
+object_store = { workspace = true, default-features = false, features = [
+  "http-base",
+  "reqwest",
+] }
 bytes = { workspace = true }
 async-trait.workspace = true
 futures.workspace = true
@@ -53,7 +56,6 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_0_3 = { package = "getrandom", version = "0.3", features = [
   "wasm_js",
 ] }
-getrandom_0_2 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [lints]
 workspace = true

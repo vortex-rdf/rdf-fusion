@@ -1,5 +1,6 @@
 use crate::numeric::cast_numeric;
 use datafusion::arrow::array::{Array, Datum, Scalar};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::numeric::{add, div, mul, sub};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
@@ -154,6 +155,22 @@ pub fn apply_numeric_binary(
             NumericBinaryOp::Div => div(lhs, rhs),
         }
         .ok()?;
+
+        // Arrow's decimal kernels (e.g., `div`) can return a different precision/scale than
+        // `(Decimal::PRECISION, Decimal::SCALE)`. Cast back safely so out-of-range values
+        // become null.
+        let result_array = match result_array.data_type() {
+            DataType::Decimal128(precision, scale)
+                if *precision != Decimal::PRECISION || *scale != Decimal::SCALE =>
+            {
+                cast(
+                    &result_array,
+                    &DataType::Decimal128(Decimal::PRECISION, Decimal::SCALE),
+                )
+                .ok()?
+            }
+            _ => result_array,
+        };
 
         let result = NumericFamilyArray::try_from_primitive(result_array)
             .expect("Valid primitive array conversion");

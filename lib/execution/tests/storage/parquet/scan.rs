@@ -692,8 +692,7 @@ fn cached_metadata(
                 .downcast_ref::<CachedParquetMetaData>()
                 .expect("Expected Parquet metadata")
                 .parquet_metadata();
-            let has_page_index =
-                metadata.column_index().is_some() && metadata.offset_index().is_some();
+            let has_page_index = metadata.page_index().is_some();
             Some((location.to_string(), has_page_index))
         })
         .collect()

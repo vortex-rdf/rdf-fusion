@@ -104,7 +104,7 @@ impl DeltaQuadsStorageBuilder {
         });
 
         let prefix_path = Path::from(log_store.root_url().path());
-        let mut list_stream = log_store.root_object_store(None).list(Some(&prefix_path));
+        let mut list_stream = log_store.root_object_store().list(Some(&prefix_path));
         let exists = match list_stream.next().await {
             Some(Ok(_)) => true,
             Some(Err(e)) => return Err(DeltaQuadsStorageError::Other(e.to_string())),

@@ -58,7 +58,7 @@ impl DeltaObjectIdClaimer {
 #[async_trait]
 impl ObjectIdClaimer for DeltaObjectIdClaimer {
     async fn claim_next_range(&self) -> Result<(i64, i64), LocalObjectIdError> {
-        let object_store = self.log_store.object_store(None);
+        let object_store = self.log_store.object_store();
 
         let mut retries = 0;
         loop {
@@ -75,11 +75,7 @@ impl ObjectIdClaimer for DeltaObjectIdClaimer {
             {
                 Ok(result) => {
                     let version = result.meta.version.clone();
-                    let e_tag = result
-                        .meta
-                        .e_tag
-                        .clone()
-                        .map(|s| s.trim_matches('"').to_string());
+                    let e_tag = result.meta.e_tag.clone();
 
                     let bytes = result.bytes().await.map_err(|e| {
                         LocalObjectIdError::ObjectIdClaimer(e.to_string())

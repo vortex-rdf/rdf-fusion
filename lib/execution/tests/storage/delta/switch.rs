@@ -88,7 +88,7 @@ async fn create_switch_test() -> (SwitchTest, Arc<DeltaQuadsStorage>) {
     let log_store = create_test_log_store();
     context.runtime_env().register_object_store(
         &Url::parse("memory://").unwrap(),
-        log_store.root_object_store(None),
+        log_store.root_object_store(),
     );
     let storage = Arc::new(
         DeltaQuadsStorageBuilder::new()

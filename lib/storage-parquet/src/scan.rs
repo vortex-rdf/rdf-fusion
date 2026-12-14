@@ -10,7 +10,9 @@ use datafusion::physical_expr::{
     OrderingRequirements, PhysicalSortExpr, ScalarFunctionExpr,
 };
 use datafusion::physical_plan::EmptyRecordBatchStream;
-use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
+use datafusion::physical_plan::execution_plan::{
+    CardinalityEffect, InvariantLevel, LimitBehavior,
+};
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterDescription,
     FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -402,8 +404,8 @@ impl ExecutionPlan for ParquetQuadScanExec {
         self.inner.child_stats_requests(partition)
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        self.inner.supports_limit_pushdown()
+    fn limit_behavior(&self) -> LimitBehavior {
+        self.inner.limit_behavior()
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -555,15 +557,6 @@ impl ExecutionPlan for ParquetQuadScanExec {
             let wrapped = self.wrap_inner(new_inner).expect("must be DataSourceExec");
             wrapped as Arc<dyn ExecutionPlan>
         }))
-    }
-
-    fn with_preserve_order(
-        &self,
-        preserve_order: bool,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        let new_inner = self.inner.with_preserve_order(preserve_order)?;
-        self.wrap_inner(new_inner)
-            .map(|p| p as Arc<dyn ExecutionPlan>)
     }
 }
 

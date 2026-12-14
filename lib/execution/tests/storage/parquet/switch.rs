@@ -225,7 +225,7 @@ async fn test_switch_with_multiple_partitions() {
       HashJoinExec (Partitioned, on=[author])
     scans:
       [ex:pub10 ex:authoredBy ?author] (no dynamic filter) -> none
-      [?author ex:name ?name] (filter: partitioned subject IN) -> [switched to Native(GSPO) for 10 values of subject, reading 8 instead of 199 pages]
+      [?author ex:name ?name] (filter: subject IN) -> [switched to Native(GSPO) for 10 values of subject, reading 8 instead of 199 pages]
     ");
     // The ten authors are spread across all four GSPO files.
     run.assert_scanned_less_by(2);
@@ -289,8 +289,8 @@ async fn test_switch_multi_column_join_with_multiple_partitions() {
       HashJoinExec (Partitioned, on=[author])
     scans:
       [ex:pub10 ex:authoredBy ?author] (no dynamic filter) -> none
-      [?author ex:name ?name] (filter: partitioned subject IN) -> [switched to Native(GSPO) for 10 values of subject, reading 8 instead of 199 pages]
-      [?author ex:name ?name] (filter: partitioned struct(subject, object) IN) -> [switched to Native(GPOS) for 5 values of object, reading 7 instead of 199 pages]
+      [?author ex:name ?name] (filter: subject IN) -> [switched to Native(GSPO) for 10 values of subject, reading 8 instead of 199 pages]
+      [?author ex:name ?name] (filter: struct(subject, object) IN) -> [switched to Native(GPOS) for 5 values of object, reading 7 instead of 199 pages]
     ");
 }
 
