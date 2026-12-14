@@ -1,5 +1,6 @@
 //! The scan leaf: a matched vortex-rdf view streamed as `Int64` id columns.
 
+use crate::VortexStorageError;
 use crate::convert::{codes_to_ids, equality_mask, graph_codes_to_ids};
 use crate::dynamic_filters::{
     contains_dynamic_filter, hash_lookup_filters, keeps_from_dynamic_filters,
@@ -8,7 +9,6 @@ use crate::pattern::ResolvedPattern;
 use crate::statistics::{
     limit_statistics, partition_count, partition_share, scan_statistics,
 };
-use crate::{VortexObjectIdDictionary, VortexStorageError};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -45,8 +45,8 @@ use std::task::Poll;
 use tokio::sync::OnceCell;
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
-    CodeChunkStream, Keep, QuadColumn, SortOrder, TermCode, ViewStatistics,
-    VortexRdfError, VortexRdfStore,
+    CodeChunkStream, Keep, QuadColumn, TermCode, ViewStatistics, VortexRdfError,
+    VortexRdfStore,
 };
 
 /// The metric counting the rows read from vortex-rdf, before the residual equality checks.
@@ -64,20 +64,6 @@ const KEEP_RANGE_CODES: &str = "keep_range_codes";
 const KEEPS_SKIPPED: &str = "keeps_skipped";
 /// The metric counting the windows of the first poll (one at most).
 const WINDOW_APPLIED: &str = "window_applied";
-/// The metric that is one when the first poll switched from an index's view to the base.
-const SWITCHED_TO_BASE: &str = "switched_to_base";
-
-/// The factor by which reading the base must read fewer rows than the planned view to switch.
-const SWITCH_FACTOR: usize = 4;
-
-/// What a scan served by an index needs to switch to the base at its first poll.
-#[derive(Clone)]
-pub(crate) struct SwitchTarget {
-    /// The whole store, sorted by subject.
-    pub base: VortexRdfStore,
-    /// Encodes the pattern's constants into keeps on the base.
-    pub dictionary: Arc<VortexObjectIdDictionary>,
-}
 
 /// How a scan reads its view.
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +81,10 @@ pub(crate) struct ScanOptions {
 /// The match (at planning) has bound the pattern's constants and, where it can, its graph. The
 /// first poll of any partition narrows the view once, for all partitions:
 /// - it keeps the active graphs the match could not express, and the codes that the dynamic
-///   filters pushed into the scan (e.g., by a hash join) still admit;
+///   filters pushed into the scan (e.g., by a hash join) still admit; on a view an index
+///   serves, vortex-rdf keeps the rows through the index, in its order, by the cheapest of a
+///   search of the index's run, the kept subjects located in the subject-sorted base, or a pass
+///   over the run;
 /// - with a `fetch` and no residual equalities, it takes the view's first `fetch` rows;
 /// - it cuts the view into contiguous partitions, in the view's order.
 ///
@@ -106,10 +95,9 @@ pub(crate) struct ScanOptions {
 ///   are dropped;
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
-/// Scans declare no output ordering, allowing the first poll to switch an index-served scan to
-/// the subject-sorted base table when a dynamic filter selectively narrows the subject column.
-/// The dynamic filters narrow the scan via keeps, and any residual `hash_lookup` predicates are
-/// evaluated per batch; the scan still answers `PushedDown::No` so the join checks exact equality.
+/// Scans declare no output ordering. The dynamic filters narrow the scan via keeps, and any
+/// residual `hash_lookup` predicates are evaluated per batch; the scan still answers
+/// `PushedDown::No` so the join checks exact equality.
 #[derive(Clone)]
 pub struct VortexQuadScanExec {
     /// The scanned pattern, as displayed.
@@ -133,8 +121,6 @@ pub struct VortexQuadScanExec {
     partitions: usize,
     /// The dynamic filters pushed into the scan, read at the first poll.
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// The base store to switch to when an index serves the view and a subject keep is selective.
-    switch: Option<SwitchTarget>,
     /// The view's partitions and residual batch filters, prepared by the first poll of any partition.
     first_poll: Arc<OnceCell<Arc<PreparedScan>>>,
     properties: Arc<PlanProperties>,
@@ -189,19 +175,10 @@ impl VortexQuadScanExec {
             fetch: None,
             partitions,
             dynamic_filters: Vec::new(),
-            switch: None,
             first_poll: Arc::new(OnceCell::new()),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
-    }
-
-    /// Enables switching to `target` at the first poll when an index serves this scan's view.
-    pub(crate) fn with_switch(mut self, target: SwitchTarget) -> Self {
-        if self.view_statistics.served_component.is_some() {
-            self.switch = Some(target);
-        }
-        self
     }
 
     /// The index component of the store that serves the view, or `None` for the base.
@@ -272,13 +249,8 @@ impl VortexQuadScanExec {
             keep_range_codes: counter(KEEP_RANGE_CODES),
             keeps_skipped: counter(KEEPS_SKIPPED),
             window_applied: counter(WINDOW_APPLIED),
-            switched_to_base: counter(SWITCHED_TO_BASE),
             vortex_wait,
             code_bounds: self.view_statistics.code_bounds,
-            switch: self.switch.clone(),
-            resolved: Arc::clone(&self.resolved),
-            planned_order: self.view_statistics.sort_order,
-            planned_rows: self.view_statistics.rows.upper_bound,
         }
     }
 }
@@ -309,15 +281,9 @@ struct FirstPoll {
     keep_range_codes: Count,
     keeps_skipped: Count,
     window_applied: Count,
-    switched_to_base: Count,
     vortex_wait: Time,
     /// The view's code bounds at planning, per quad column.
     code_bounds: [Option<(TermCode, TermCode)>; 4],
-    switch: Option<SwitchTarget>,
-    resolved: Arc<ResolvedPattern>,
-    /// The planned view's order and row upper bound.
-    planned_order: Option<SortOrder>,
-    planned_rows: usize,
 }
 
 /// Shared result of the first poll: the narrowed partitions and any residual batch filters.
@@ -366,13 +332,10 @@ impl FirstPoll {
             );
         }
 
-        let mut view = if let Some(switched) = self.try_switch(&keeps).await? {
-            self.switched_to_base.add(1);
-            switched
-        } else if !keeps.is_empty() {
-            waited(&self.vortex_wait, self.view.keep_many(&keeps)).await?
-        } else {
+        let mut view = if keeps.is_empty() {
             self.view
+        } else {
+            waited(&self.vortex_wait, self.view.keep_many(&keeps)).await?
         };
         // Only window the view when no per-batch residual check can drop rows before `fetch`.
         if residual_filters.is_empty()
@@ -386,97 +349,6 @@ impl FirstPoll {
             parts: parts.into(),
             residual_filters,
         }))
-    }
-
-    /// The subject-sorted base table narrowed to the pattern constants and dynamic keeps, when
-    /// a subject keep makes reading the base clearly cheaper than scanning the planned index view.
-    async fn try_switch(
-        &self,
-        keeps: &[(QuadColumn, Keep)],
-    ) -> DFResult<Option<VortexRdfStore>> {
-        let Some(target) = &self.switch else {
-            return Ok(None);
-        };
-        if self.resolved.is_bound(QuadColumn::S) || self.locates_subject() {
-            return Ok(None);
-        }
-        let Some((_, subject_keep)) =
-            keeps.iter().find(|(column, _)| *column == QuadColumn::S)
-        else {
-            return Ok(None);
-        };
-        let located = waited(
-            &self.vortex_wait,
-            target.base.keep(QuadColumn::S, subject_keep),
-        )
-        .await?;
-        let rows = located
-            .view_statistics()
-            .map_err(vortex_error)?
-            .rows
-            .upper_bound;
-        if rows == 0 {
-            return Ok(Some(located));
-        }
-        if rows.saturating_mul(SWITCH_FACTOR) > self.planned_rows {
-            return Ok(None);
-        }
-
-        let base_bounds = target
-            .base
-            .view_statistics()
-            .map_err(vortex_error)?
-            .code_bounds;
-        let dictionary = &target.dictionary;
-        let mut base_keeps: Vec<(QuadColumn, Keep)> = Vec::new();
-        let resolved = &self.resolved;
-        if let Some(predicate) = &resolved.predicate {
-            let Some(code) = dictionary.encode_term(predicate.into()).await? else {
-                return Ok(None);
-            };
-            base_keeps.push((QuadColumn::P, Keep::set([code])));
-        }
-        if let Some(object) = &resolved.object {
-            let Some(code) = dictionary.encode_term(object.as_ref()).await? else {
-                return Ok(None);
-            };
-            base_keeps.push((QuadColumn::O, Keep::set([code])));
-        }
-        if let Some(graph) = &resolved.graph {
-            let Some(code) = dictionary.encode_graph(graph.as_ref()).await? else {
-                return Ok(None);
-            };
-            // Skip the graph keep when every quad in the base store already belongs to `graph`.
-            if base_bounds[QuadColumn::G as usize] != Some((code, code)) {
-                base_keeps.push((QuadColumn::G, Keep::set([code])));
-            }
-        }
-        base_keeps.extend(
-            keeps
-                .iter()
-                .filter(|(column, _)| *column != QuadColumn::S)
-                .cloned(),
-        );
-        if base_keeps.is_empty() {
-            return Ok(Some(located));
-        }
-        let view = waited(&self.vortex_wait, located.keep_many(&base_keeps)).await?;
-        Ok(Some(view))
-    }
-
-    /// Whether the planned view's sort order puts `S` right after the bound columns, so the
-    /// index already locates a subject keep by bisection.
-    fn locates_subject(&self) -> bool {
-        use QuadColumn::{G, O, P, S};
-        let columns = match self.planned_order {
-            Some(SortOrder::Spog) | None => return true,
-            Some(SortOrder::Posg) => [P, O, S, G],
-            Some(SortOrder::Ospg) => [O, S, P, G],
-        };
-        columns
-            .into_iter()
-            .find(|column| !self.resolved.is_bound(*column))
-            == Some(S)
     }
 }
 
@@ -900,7 +772,7 @@ mod tests {
         ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
     };
     use std::sync::Arc;
-    use vortex_rdf_core::{IndexType, QuadColumn, SortOrder};
+    use vortex_rdf_core::{IndexType, QuadColumn};
 
     const A: &str = "<http://ex/a>";
     const B: &str = "<http://ex/b>";
@@ -1510,29 +1382,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switches_index_served_scan_to_base_on_selective_subject_keep() {
+    async fn a_subject_keep_reads_the_planned_index_view_in_its_order() {
         let fixture = generated().await;
         let plan = fixture
             .scan(&default_graph("?s", "<http://ex/p1>", "?o"), None)
             .await;
-        assert_eq!(
-            scan_of(&plan).view_statistics.sort_order,
-            Some(SortOrder::Posg)
-        );
-        let s1 = fixture.code("<http://ex/s1>").await as i64;
-        let s301 = fixture.code("<http://ex/s301>").await as i64;
+        let scan = scan_of(&plan);
+        assert_eq!(scan.served_component(), Some("index:posg"));
+        assert_eq!(scan.partitions, 1);
+        // The base sorts `s103` before `s25`; the index sorts their objects `o3` after `o25`.
         let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
-        let filter = in_list(
-            Arc::clone(&subject),
-            vec![lit(s1), lit(s301)],
-            &false,
-            &plan.schema(),
-        )
-        .unwrap();
+        let mut codes = Vec::new();
+        for name in ["s103", "s25"] {
+            let code = fixture.code(&format!("<http://ex/{name}>")).await;
+            codes.push(lit(code as i64));
+        }
+        let filter = in_list(Arc::clone(&subject), codes, &false, &plan.schema())
+            .expect("an IN list");
         let narrowed = pushed(&plan, vec![dynamic(vec![subject], filter)]);
-        let rows = fixture.rows(Arc::clone(&narrowed)).await;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(metric(&narrowed, "switched_to_base"), Some(1));
+        assert_eq!(
+            fixture.partition_rows(&narrowed, 0).await,
+            [vec![ex("s25"), ex("o25")], vec![ex("s103"), ex("o3")]]
+        );
+        assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
+        assert_eq!(metric(&narrowed, "keep_set_codes"), Some(2));
     }
 
     #[tokio::test]
