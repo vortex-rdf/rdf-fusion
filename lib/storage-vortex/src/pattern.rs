@@ -4,6 +4,7 @@ use crate::{VortexObjectIdDictionary, VortexStorageError};
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, NamedNodePattern,
     NamedOrBlankNode, QuadComponent, QuadPattern, Term, TermPattern, Variable,
+    blank_node_column_name,
 };
 use std::collections::HashMap;
 use vortex_rdf_core::{Keep, QuadColumn, TermCode};
@@ -100,13 +101,14 @@ fn constant(pattern: &TermPattern, mode: BlankNodeMatchingMode) -> Option<Term> 
     }
 }
 
-/// The name each position binds, in the order graph, subject, predicate, object.
+/// The name each position binds, in the order graph, subject, predicate, object. A name is
+/// spelled as its column in `QuadPattern::compute_projected_components`.
 fn bound_names(pattern: &QuadPattern) -> [Option<String>; 4] {
     let mode = pattern.blank_node_mode;
     let name = |p: &TermPattern| match p {
         TermPattern::Variable(variable) => Some(variable.as_str().to_owned()),
         TermPattern::BlankNode(node) if mode == BlankNodeMatchingMode::Variable => {
-            Some(node.as_str().to_owned())
+            Some(blank_node_column_name(node.as_ref()))
         }
         _ => None,
     };
@@ -334,7 +336,7 @@ mod tests {
         assert_eq!(variable.subject, None);
         assert_eq!(
             variable.outputs,
-            vec![out(QuadColumn::S, "b1"), out(QuadColumn::O, "o")]
+            vec![out(QuadColumn::S, "_:b1"), out(QuadColumn::O, "o")]
         );
     }
 
@@ -367,6 +369,41 @@ mod tests {
             .await,
         );
         assert_eq!(r.equalities, vec![(QuadColumn::G, QuadColumn::S)]);
+    }
+
+    #[tokio::test]
+    async fn blank_nodes_do_not_clash_with_variables() {
+        let fixture = Fixture::new(FixtureStore::Resident).await;
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                ["?x", "<http://ex/q>", "_:x"],
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            r.outputs,
+            vec![out(QuadColumn::S, "x"), out(QuadColumn::O, "_:x")]
+        );
+        assert!(r.equalities.is_empty());
+
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::DefaultGraph,
+                None,
+                ["_:x", "<http://ex/q>", "_:x"],
+                BlankNodeMatchingMode::Variable,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.outputs, vec![out(QuadColumn::S, "_:x")]);
+        assert_eq!(r.equalities, vec![(QuadColumn::S, QuadColumn::O)]);
     }
 
     #[tokio::test]

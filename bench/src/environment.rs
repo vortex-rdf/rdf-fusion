@@ -3,7 +3,7 @@ use crate::requirement::BenchRequirement;
 use crate::{BenchQuadStorageTypeArg, BenchmarkingConfig, QuadStorageLocationArg};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::object_store::memory::InMemory;
 use datafusion::prelude::SessionConfig;
 use deltalake::logstore::{IORuntime, StorageConfig, logstore_with};
@@ -11,7 +11,8 @@ use rdf_fusion::common::config::{RdfFusionOptions, RdfFusionSessionConfigExt};
 use rdf_fusion::common::{GraphName, RdfInput};
 use rdf_fusion::encoding::QuadStorageEncodingName;
 use rdf_fusion::execution::{
-    RdfFusionContextBuilder, session_config_from_env_for_rdf_fusion,
+    RdfFusionContextBuilder, default_runtime_env_builder,
+    session_config_from_env_for_rdf_fusion,
 };
 use rdf_fusion::storage::delta::{DeltaQuadsStorageBuilder, LoadMode};
 use rdf_fusion::storage::parquet::ParquetQuadStorage;
@@ -274,7 +275,7 @@ impl<'ctx> BenchmarkContext<'ctx> {
 
     /// Creates a [RuntimeEnv] with the configured memory limits and caching.
     pub async fn create_runtime_env(&self) -> Arc<RuntimeEnv> {
-        let mut builder = RuntimeEnvBuilder::new();
+        let mut builder = default_runtime_env_builder();
         if let Some(memory_limit) = self.context.config.memory_limit {
             builder = builder.with_memory_limit(memory_limit, 1.0);
         }
@@ -334,7 +335,8 @@ impl<'ctx> BenchmarkContext<'ctx> {
         let runtime_env = self.create_runtime_env().await;
 
         let session_config = self.context.config.data_fusion_config.clone();
-        let context = RdfFusionContextBuilder::new(delta_storage)
+        let context = RdfFusionContextBuilder::new()
+            .with_storage(delta_storage)
             .with_session_config(Some(session_config))
             .with_runtime_env(Some(runtime_env))
             .build()?;
@@ -427,7 +429,8 @@ impl<'ctx> BenchmarkContext<'ctx> {
                 }
             };
 
-        let context = RdfFusionContextBuilder::new(storage_backend)
+        let context = RdfFusionContextBuilder::new()
+            .with_storage(storage_backend)
             .with_session_config(Some(self.context.config.data_fusion_config.clone()))
             .with_runtime_env(Some(runtime_env))
             .build()

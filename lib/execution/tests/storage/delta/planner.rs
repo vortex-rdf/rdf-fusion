@@ -230,7 +230,7 @@ async fn test_generic_planner_installed_by_default_and_materializes_small_scans(
     let plan = ctx.get_plan_string().await;
     assert_plan_snapshot!(
         plan,
-        @"ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<https://my.com/s> ?p ?o], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GSPO/part-<file>.parquet]]}, projection=[predicate@2 as p, object@3 as o], file_type=parquet, predicate=graph@0 IS NULL AND subject@1 = <https://my.com/s>"
+        @"ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<https://my.com/s> ?p ?o], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GSPO/part-<file>.parquet]]}, projection=[predicate@2 as p, object@3 as o], file_type=parquet"
     );
 
     // With a threshold, the small matching scan is executed during planning.
@@ -244,7 +244,7 @@ async fn test_generic_planner_installed_by_default_and_materializes_small_scans(
     let plan = ctx.get_plan_string().await;
     assert_plan_snapshot!(
         plan,
-        @"MaterializedQuadPatternExec: rows=1, source=[ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<https://my.com/s> ?p ?o], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GSPO/part-<file>.parquet]]}, projection=[predicate@2 as p, object@3 as o], file_type=parquet, predicate=graph@0 IS NULL AND subject@1 = <https://my.com/s>]"
+        @"MaterializedQuadPatternExec: rows=1, source=[ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<https://my.com/s> ?p ?o], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GSPO/part-<file>.parquet]]}, projection=[predicate@2 as p, object@3 as o], file_type=parquet]"
     );
 }
 
@@ -252,10 +252,10 @@ async fn test_generic_planner_installed_by_default_and_materializes_small_scans(
 #[tokio::test]
 async fn test_storage_planner_takes_precedence_over_generic() {
     let ctx = PlannerTestContext::new(QuadStorageEncodingName::String, vec![], 1).await;
-    let rdf_ctx =
-        RdfFusionContextBuilder::new(Arc::clone(&ctx.storage) as Arc<dyn QuadStorage>)
-            .build()
-            .unwrap();
+    let rdf_ctx = RdfFusionContextBuilder::new()
+        .with_storage(Arc::clone(&ctx.storage) as Arc<dyn QuadStorage>)
+        .build()
+        .unwrap();
 
     let session_state = SessionStateBuilder::from(rdf_ctx.session_context().state())
         .with_query_planner(Arc::new(RdfFusionPlanner::new_with_snapshot(
@@ -311,11 +311,11 @@ impl PlannerTestContext {
                 .unwrap(),
         );
 
-        let context =
-            RdfFusionContextBuilder::new(Arc::clone(&storage) as Arc<dyn QuadStorage>)
-                .with_session_config(Some(config))
-                .build()
-                .unwrap();
+        let context = RdfFusionContextBuilder::new()
+            .with_storage(Arc::clone(&storage) as Arc<dyn QuadStorage>)
+            .with_session_config(Some(config))
+            .build()
+            .unwrap();
         // The storage and the query engine must share the object store, as planning reads the
         // Parquet metadata of the storage's files.
         context
@@ -379,13 +379,12 @@ impl PlannerTestContext {
 
     /// Returns the formatted string representation of the physical plan.
     async fn get_plan_string(&self) -> String {
-        let context = RdfFusionContextBuilder::new(
-            Arc::clone(&self.storage) as Arc<dyn QuadStorage>
-        )
-        .with_session_config(Some(self.session.copied_config()))
-        .with_runtime_env(Some(self.session.runtime_env()))
-        .build()
-        .unwrap();
+        let context = RdfFusionContextBuilder::new()
+            .with_storage(Arc::clone(&self.storage) as Arc<dyn QuadStorage>)
+            .with_session_config(Some(self.session.copied_config()))
+            .with_runtime_env(Some(self.session.runtime_env()))
+            .build()
+            .unwrap();
         let session_context = context.session_context();
 
         let logical_plan = LogicalPlan::Extension(Extension {

@@ -5,17 +5,19 @@ use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{ScalarValue, internal_datafusion_err};
 use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::{Expr, Operator, col, lit};
+use datafusion::parquet::arrow::arrow_reader::RowSelection;
 use datafusion::parquet::arrow::parquet_column;
 use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, Literal,
 };
-use datafusion::physical_plan::{
-    ExecutionPlan, PhysicalExpr, StatisticsArgs, StatisticsContext,
-};
+use datafusion::physical_plan::metrics::Time;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use futures::FutureExt;
 use rdf_fusion_common::{DFResult, QuadComponent, RdfSortOrder};
 use rdf_fusion_logical::quad_pattern::QuadPattern;
@@ -23,15 +25,20 @@ use rdf_fusion_storage::quad_tables::is_component_bound;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fmt::{Debug, Display, Formatter};
+use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tracing::debug;
 
-/// The factor by which the alternative scan must read fewer rows than the planned scan.
+/// The factor by which the alternative scan must read fewer pages than the planned scan.
 ///
 /// The factor accounts for the inaccuracy of the estimates and for the cost of planning the
 /// alternative scan at execution time.
 const SWITCH_FACTOR: usize = 4;
+
+/// The maximum number of values of an IN list that DataFusion's pruning uses (`MAX_IN_LIST_SIZE` of
+/// `datafusion-pruning`). It ignores IN lists with more values.
+const DATAFUSION_MAX_IN_LIST_SIZE: usize = 20;
 
 /// The quad tables that a [`QuadTableSwitch`] can switch between. All quad tables contain the same
 /// quads.
@@ -43,7 +50,7 @@ pub trait SwitchableQuadTables: Debug + Send + Sync {
 
     /// Builds the scan of the `pattern` from the quad table at `idx`, applying the `filter` in
     /// addition to the filters of the pattern. The files are split into (at most)
-    /// `num_partitions` groups. The scan must not switch itself.
+    /// `num_partitions` groups. The scan must not switch itself, and it must be pruned eagerly.
     async fn build_scan(
         &self,
         idx: usize,
@@ -64,24 +71,35 @@ pub trait SwitchableQuadTables: Debug + Send + Sync {
 /// 1. **Find a lookup.** The scan inspects the complete dynamic filters that have been pushed into
 ///    it. HashJoinExec (`CollectLeft` and `Partitioned`) completes its filter before it polls the
 ///    probe side, so the scan never waits for a filter. If a filter requires
-///    `column IN (v1, ..., vk)` for a column that is not bound in the pattern, and another quad
-///    table sorts this column right after the bound columns, this quad table can look up the `k`
-///    values (see `Self::lookup_table`).
-/// 2. **Check a cheap bound.** A lookup reads about `k` times the rows per page of the planned
-///    files. If this is not `SWITCH_FACTOR` times fewer than the planned scan's estimated rows,
-///    the scan keeps the planned quad table without loading any metadata of the other quad table.
-/// 3. **Plan the alternative scan.** The alternative scan is planned with eager pruning, using the
-///    IN list as an additional filter. This loads the metadata of the other quad table and yields
-///    an accurate estimate. The bound of step 2 may be too low, for example, if a value has more
-///    rows than fit into a page.
-/// 4. **Compare.** The scan switches if the alternative scan's estimated rows are `SWITCH_FACTOR`
-///    times fewer than the planned scan's.
+///    `column IN (v1, ..., vk)` for a column that is not bound in the pattern, and a quad table
+///    sorts this column right after the bound columns, this quad table can look up the `k`
+///    values (see `Self::lookup_table`). This may be the planned quad table itself, unless
+///    DataFusion's pruning, which the planned scan applies when opening a file, already uses the
+///    IN list. DataFusion's pruning ignores IN lists with more than
+///    [`DATAFUSION_MAX_IN_LIST_SIZE`] values and cannot use the IN lists of multi-column joins
+///    (`struct(..) IN (..)`) or partitioned joins at all.
+/// 2. **Count the planned pages.** The planned scan reads the pages of the lookup column that
+///    overlap the rows selected by its eager pruning. If these are fewer than `SWITCH_FACTOR`,
+///    no lookup can read clearly fewer pages, and the scan keeps the planned quad table without
+///    loading any metadata of the other quad table.
+/// 3. **Count the alternative pages.** The alternative scan is planned with eager pruning, using
+///    the IN lists of all columns as an additional filter (see `lookup_filter`). Its pruning
+///    binary searches the values of the lookup column in the page index of the quad table.
+///    Values that share a page count the page only once.
+/// 4. **Compare.** The scan switches to the alternative scan if it reads `SWITCH_FACTOR` times
+///    fewer pages than the planned scan. If the alternative scan uses the planned quad table, it
+///    is used if it reads fewer pages at all, as both scans read the same pages for the same
+///    rows.
+///
+/// Pages are compared instead of rows, as both scans decode entire pages. A lookup that selects a
+/// single row of a page still decodes the page.
 ///
 /// # Equivalence
 ///
-/// The alternative scan uses the same pattern, projection, and number of partitions. Partition `i`
-/// of the switched scan executes partition `i` of the alternative scan. As the alternative scan is
-/// ordered differently, a scan that declares an output ordering never switches.
+/// The alternative scan uses the same pattern, projection, pushed-down filters, and number of
+/// partitions. Partition `i` of the switched scan executes partition `i` of the alternative scan.
+/// As the alternative scan may be ordered differently, a scan that declares an output ordering
+/// never switches.
 #[derive(Clone)]
 pub struct QuadTableSwitch {
     quad_tables: Arc<dyn SwitchableQuadTables>,
@@ -89,12 +107,14 @@ pub struct QuadTableSwitch {
     planned_table: usize,
     projection: PushdownProjection,
     decision: Arc<OnceCell<Arc<SwitchDecision>>>,
+    /// The time spent making the decision.
+    decision_time: Time,
 }
 
 /// A quad table that can look up the values of an IN list of a dynamic filter.
 struct Lookup {
     component: QuadComponent,
-    values: Vec<ScalarValue>,
+    num_values: usize,
     /// The index of the quad table in [`QuadTableSwitch::quad_tables`].
     table: usize,
 }
@@ -110,6 +130,7 @@ impl QuadTableSwitch {
             planned_table,
             projection,
             decision: Arc::new(OnceCell::new()),
+            decision_time: Time::new(),
         }
     }
 
@@ -117,6 +138,7 @@ impl QuadTableSwitch {
     pub(crate) fn reset(&self) -> Self {
         Self {
             decision: Arc::new(OnceCell::new()),
+            decision_time: Time::new(),
             ..self.clone()
         }
     }
@@ -124,6 +146,11 @@ impl QuadTableSwitch {
     /// Returns the decision, if it has already been made.
     pub(crate) fn current_decision(&self) -> Option<&Arc<SwitchDecision>> {
         self.decision.get()
+    }
+
+    /// Returns the time spent making the decision.
+    pub(crate) fn decision_time(&self) -> &Time {
+        &self.decision_time
     }
 
     /// Returns the decision for the `planned` scan, making it if necessary.
@@ -136,7 +163,9 @@ impl QuadTableSwitch {
             .decision
             .get_or_init(|| {
                 Box::pin(async {
+                    let timer = self.decision_time.timer();
                     let decision = self.decide(planned, context).await;
+                    timer.done();
                     debug!(
                         "Quad table switch for [{}]: {decision}",
                         planned.quad_pattern().triple_pattern
@@ -180,28 +209,32 @@ impl QuadTableSwitch {
                     &pattern.triple_pattern,
                     pattern.blank_node_mode,
                 );
-                (!bound).then_some((component, condition.values))
+                (!bound).then_some((component, condition))
             })
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return SwitchDecision::kept("the dynamic filter has no IN list");
         }
         // The fewest values promise the most selective lookup.
-        candidates.sort_by_key(|(_, values)| values.len());
-        let Some(lookup) = candidates.into_iter().find_map(|(component, values)| {
-            let table = self.lookup_table(pattern, component)?;
+        candidates.sort_by_key(|(_, condition)| condition.values.len());
+        let Some(lookup) = candidates.iter().find_map(|(component, condition)| {
+            let table = self.lookup_table(pattern, *component)?;
+            // The planned scan already prunes with this IN list when it opens a file. A lookup in
+            // the planned quad table cannot read fewer pages.
+            if table == self.planned_table && condition.pruned_on_open {
+                return None;
+            }
             Some(Lookup {
-                component,
-                values,
+                component: *component,
+                num_values: condition.values.len(),
                 table,
             })
         }) else {
-            return SwitchDecision::kept(
-                "no other quad table supports lookups of the IN list",
-            );
+            return SwitchDecision::kept("no quad table supports lookups of the IN list");
         };
+        let filter = lookup_filter(&candidates);
 
-        match self.try_switch(planned, context, lookup).await {
+        match self.try_switch(planned, context, lookup, filter).await {
             Ok(decision) => decision,
             Err(error) => SwitchDecision::kept(format!(
                 "planning the alternative scan failed: {error}"
@@ -215,49 +248,104 @@ impl QuadTableSwitch {
         planned: &ParquetQuadScanExec,
         context: &TaskContext,
         lookup: Lookup,
+        filter: Expr,
     ) -> DFResult<SwitchDecision> {
-        let inner = planned.inner_scan();
-        let num_values = lookup.values.len();
+        let num_values = lookup.num_values;
         let column = lookup.component.column_name();
-        let Some(planned_rows) = estimated_rows(inner.as_ref())? else {
-            return Ok(SwitchDecision::kept("the planned scan has no row estimate"));
-        };
-
-        // Step 2: Check a cheap bound.
         let state = session_state(context);
-        let rows_per_page = rows_per_page(&state, inner, column).await?;
-        if num_values
-            .saturating_mul(rows_per_page)
-            .saturating_mul(SWITCH_FACTOR)
-            > planned_rows
-        {
+
+        // Step 2: Count the planned pages.
+        let planned_pages = count_pages(&state, planned.inner_scan(), column).await?;
+        if planned_pages < SWITCH_FACTOR {
             return Ok(SwitchDecision::kept(format!(
-                "{num_values} values x {rows_per_page} rows per page are not clearly fewer \
-                 than {planned_rows} rows"
+                "the planned scan reads only {planned_pages} pages"
             )));
         }
 
-        // Step 3: Plan the alternative scan.
+        // Step 3: Count the alternative pages.
+        let Some(alternative) = self
+            .plan_alternative(planned, &state, lookup.table, filter)
+            .await?
+        else {
+            return Ok(SwitchDecision::kept(
+                "the alternative scan cannot push down the pattern or the pushdowns of the planned scan",
+            ));
+        };
+        let pages = count_pages(&state, alternative.inner_scan(), column).await?;
+
+        // Step 4: Compare.
+        // Only natively sorted quad tables support lookups (see `lookup_table`).
+        let table = self.quad_tables.native_sort_orders()[lookup.table]
+            .clone()
+            .map(|components| RdfSortOrder::NativeOrder(components).to_string())
+            .unwrap_or_default();
+        let reads_fewer_pages = if lookup.table == self.planned_table {
+            pages < planned_pages
+        } else {
+            pages.saturating_mul(SWITCH_FACTOR) <= planned_pages
+        };
+        if !reads_fewer_pages {
+            return Ok(SwitchDecision::Kept {
+                reason: format!(
+                    "{table} reads {pages} pages for {num_values} values, which are not \
+                     clearly fewer than {planned_pages} pages"
+                ),
+                alternative: Some(alternative),
+            });
+        }
+        Ok(SwitchDecision::Switched(SwitchedScan {
+            table,
+            column,
+            num_values,
+            planned_pages,
+            pages,
+            scan: alternative,
+        }))
+    }
+
+    /// Plans the scan of the planned scan's pattern from the quad table at `table`, with the
+    /// `filter` of the lookup. Returns [`None`] if the filter cannot be pushed into the scan.
+    ///
+    /// The pushdowns into the planned scan (filters and projections) are replayed on the
+    /// alternative scan, such that it has the same schema and filters. Dynamic filters (e.g., from
+    /// the hash join that provided the lookup) are not re-applied. They never change the result
+    /// of their parent operator, and the alternative scan already uses the values of the lookup
+    /// for eager pruning and as its row filter. Re-applying them would only repeat this work: the
+    /// Parquet source prunes with them again when opening a file and evaluates them for every row.
+    async fn plan_alternative(
+        &self,
+        planned: &ParquetQuadScanExec,
+        state: &SessionState,
+        table: usize,
+        filter: Expr,
+    ) -> DFResult<Option<Arc<ParquetQuadScanExec>>> {
         let num_partitions = planned.properties().output_partitioning().partition_count();
-        let filter = lookup_filter(column, lookup.values);
         let alternative = self
             .quad_tables
             .build_scan(
-                lookup.table,
+                table,
                 planned.quad_pattern(),
                 self.projection.clone(),
-                &state,
+                state,
                 filter,
                 num_partitions,
             )
             .await?;
         // If the filter cannot be pushed into the scan, the scan is wrapped (e.g., in a FilterExec).
         let Some(alternative) = alternative.downcast_ref::<ParquetQuadScanExec>() else {
-            return Ok(SwitchDecision::kept(
-                "the alternative scan cannot push down the pattern",
-            ));
+            return Ok(None);
         };
-        let alternative = Arc::new(alternative.clone());
+        let pushdowns = planned
+            .pushdowns()
+            .iter()
+            .filter(|pushdown| !pushdown.is_dynamic_filter())
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(alternative) = Arc::new(alternative.clone())
+            .apply_pushdowns(&pushdowns, state.config_options())?
+        else {
+            return Ok(None);
+        };
         if alternative.schema() != planned.schema()
             || alternative
                 .properties()
@@ -269,38 +357,13 @@ impl QuadTableSwitch {
                 "The alternative scan has a different schema or more partitions"
             ));
         }
-
-        // Step 4: Compare.
-        // Only natively sorted quad tables support lookups (see `lookup_table`).
-        let table = self.quad_tables.native_sort_orders()[lookup.table]
-            .clone()
-            .map(|components| RdfSortOrder::NativeOrder(components).to_string())
-            .unwrap_or_default();
-        let estimated_rows = estimated_rows(alternative.as_ref())?.unwrap_or(usize::MAX);
-        if estimated_rows.saturating_mul(SWITCH_FACTOR) > planned_rows {
-            return Ok(SwitchDecision::Kept {
-                reason: format!(
-                    "{table} estimates {estimated_rows} rows for {num_values} values, \
-                     which are not clearly fewer than {planned_rows} rows"
-                ),
-                alternative: Some(alternative),
-            });
-        }
-        Ok(SwitchDecision::Switched(SwitchedScan {
-            table,
-            column,
-            num_values,
-            planned_rows,
-            estimated_rows,
-            scan: alternative,
-        }))
+        Ok(Some(alternative))
     }
 
     /// Returns the quad table that can look up values of the `component`, in addition to the bound
     /// components of the `pattern`. This is a natively sorted quad table whose sort order starts
-    /// with bound components and the `component`. On ties, the first quad table is chosen.
-    ///
-    /// Returns [`None`] if the planned quad table already supports these lookups.
+    /// with bound components and the `component`. The quad table with the longest such prefix is
+    /// chosen. On ties, the planned quad table is preferred, then the first quad table.
     fn lookup_table(
         &self,
         pattern: &QuadPattern,
@@ -324,18 +387,16 @@ impl QuadTableSwitch {
             prefix.contains(&&component).then_some(prefix.len())
         };
 
-        let sort_orders = self.quad_tables.native_sort_orders();
-        if lookup_prefix(sort_orders[self.planned_table].as_deref()).is_some() {
-            return None;
-        }
-        sort_orders
+        self.quad_tables
+            .native_sort_orders()
             .into_iter()
             .enumerate()
             .filter_map(|(idx, components)| {
-                Some((lookup_prefix(components.as_deref())?, Reverse(idx)))
+                let prefix = lookup_prefix(components.as_deref())?;
+                Some((prefix, idx == self.planned_table, Reverse(idx)))
             })
             .max()
-            .map(|(_, Reverse(idx))| idx)
+            .map(|(_, _, Reverse(idx))| idx)
     }
 }
 
@@ -384,11 +445,7 @@ impl SwitchDecision {
 
 impl Display for SwitchedScan {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{}, estimated_rows={}]",
-            self.table, self.estimated_rows
-        )
+        write!(f, "[{}]", self.table)
     }
 }
 
@@ -400,12 +457,12 @@ impl Display for SwitchDecision {
             SwitchDecision::Switched(switched) => {
                 write!(
                     f,
-                    "[switched to {} for {} values of {}, estimated_rows={} instead of {}]",
+                    "[switched to {} for {} values of {}, reading {} instead of {} pages]",
                     switched.table,
                     switched.num_values,
                     switched.column,
-                    switched.estimated_rows,
-                    switched.planned_rows,
+                    switched.pages,
+                    switched.planned_pages,
                 )
             }
         }
@@ -414,8 +471,7 @@ impl Display for SwitchDecision {
 
 /// A scan that switched to another quad table.
 ///
-/// The display only shows the quad table and the estimated rows (see [`SwitchDecision`] for
-/// the details).
+/// The display only shows the quad table (see [`SwitchDecision`] for the details).
 #[derive(Debug)]
 pub struct SwitchedScan {
     /// The name of the quad table (e.g., `Native(GSPO)`).
@@ -423,8 +479,10 @@ pub struct SwitchedScan {
     /// The column that is looked up.
     column: &'static str,
     num_values: usize,
-    planned_rows: usize,
-    estimated_rows: usize,
+    /// The pages of the lookup column that the planned scan reads.
+    planned_pages: usize,
+    /// The pages of the lookup column that the alternative scan reads.
+    pages: usize,
     /// The alternative scan.
     scan: Arc<ParquetQuadScanExec>,
 }
@@ -472,24 +530,26 @@ fn dynamic_filters(scan: &DataSourceExec) -> Vec<Arc<dyn PhysicalExpr>> {
     filters
 }
 
-/// Returns the filter that restricts `column` to the `values` of a lookup.
+/// Returns the filter of a lookup: the conjunction of `conditions`, each restricting a column to
+/// its values.
 ///
-/// The filter is a disjunction of equalities instead of an IN list, as DataFusion only prunes row
-/// groups and pages with IN lists of up to 20 values (see `MAX_IN_LIST_SIZE`). Without pruning,
-/// the alternative scan's estimate would cover the whole range of the values. The cheap bound
-/// (step 2) keeps the number of values small.
-fn lookup_filter(column: &str, values: Vec<ScalarValue>) -> Expr {
-    values
-        .into_iter()
-        .map(|value| col(column).eq(lit(value)))
-        .reduce(Expr::or)
-        .unwrap_or_else(|| lit(false))
-}
-
-/// Returns the estimated number of rows of the `plan`, if known.
-fn estimated_rows(plan: &dyn ExecutionPlan) -> DFResult<Option<usize>> {
-    let statistics = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
-    Ok(statistics.num_rows.get_value().copied())
+/// All conditions are used, not only the one of the lookup column, as the dynamic filters are not
+/// re-applied to the alternative scan (see [`QuadTableSwitch::try_switch`]). For example, the IN
+/// list of a multi-column join restricts each of its columns. The eager pruning of the alternative
+/// scan supports `IN` lists of any size (see `sorted_pruning`), unlike DataFusion's pruning (see
+/// `MAX_IN_LIST_SIZE`).
+fn lookup_filter(conditions: &[(QuadComponent, InListCondition)]) -> Expr {
+    conditions
+        .iter()
+        .map(|(component, InListCondition { values, .. })| {
+            if values.is_empty() {
+                return lit(false);
+            }
+            col(component.column_name())
+                .in_list(values.iter().cloned().map(lit).collect(), false)
+        })
+        .reduce(Expr::and)
+        .unwrap_or_else(|| lit(true))
 }
 
 /// Returns the files of the `scan`.
@@ -513,13 +573,19 @@ fn planned_files(
 struct InListCondition {
     column: String,
     values: Vec<ScalarValue>,
+    /// Whether DataFusion's pruning, which the planned scan applies when opening a file, uses this
+    /// condition. This is the case for an IN list of a single column with at most
+    /// [`DATAFUSION_MAX_IN_LIST_SIZE`] values.
+    pruned_on_open: bool,
 }
 
 /// Returns the conditions `column IN (values)` that every row matching `expr` fulfills.
 ///
 /// HashJoinExec creates the following filters:
 /// - `CollectLeft`: `col >= min AND col <= max AND col IN (SET) ([..])` (the IN list is missing if
-///   the build side has too many distinct values).
+///   the build side has too many distinct values). For a join on multiple columns, the IN list
+///   contains tuples: `struct(col0, col1) IN (SET) ([{c0:..,c1:..}, ...])`. Each column is
+///   restricted to the values of its field (see [`struct_in_list_conditions`]).
 /// - `Partitioned`: `CASE hash(col) % n WHEN 0 THEN <filter of partition 0> ... ELSE false END`.
 ///   A row matches the filter of at most one partition. Hence, a column is restricted to the union
 ///   of the IN lists of all partitions, if each partition has an IN list for it.
@@ -536,9 +602,6 @@ fn in_list_conditions(expr: &Arc<dyn PhysicalExpr>) -> Vec<InListCondition> {
         if in_list.negated() {
             return Vec::new();
         }
-        let Some(column) = in_list.expr().downcast_ref::<Column>() else {
-            return Vec::new();
-        };
         let Some(values) = in_list
             .list()
             .iter()
@@ -547,15 +610,20 @@ fn in_list_conditions(expr: &Arc<dyn PhysicalExpr>) -> Vec<InListCondition> {
         else {
             return Vec::new();
         };
-        // A null value never matches.
-        let values = values
-            .into_iter()
-            .filter(|value| !value.is_null())
-            .collect();
-        return vec![InListCondition {
-            column: column.name().to_owned(),
-            values,
-        }];
+        if let Some(column) = in_list.expr().downcast_ref::<Column>() {
+            return vec![InListCondition {
+                column: column.name().to_owned(),
+                pruned_on_open: values.len() <= DATAFUSION_MAX_IN_LIST_SIZE,
+                // A null value never matches.
+                values: values.into_iter().filter(|v| !v.is_null()).collect(),
+            }];
+        }
+        if let Some(func) = in_list.expr().downcast_ref::<ScalarFunctionExpr>()
+            && func.fun().name() == "struct"
+        {
+            return struct_in_list_conditions(func.args(), &values);
+        }
+        return Vec::new();
     }
 
     if let Some(case) = expr.downcast_ref::<CaseExpr>() {
@@ -581,17 +649,71 @@ fn in_list_conditions(expr: &Arc<dyn PhysicalExpr>) -> Vec<InListCondition> {
                         .find(|other| other.column == condition.column)?;
                     values.extend(other.values.iter().cloned());
                 }
-                let mut seen = HashSet::new();
-                values.retain(|value| seen.insert(value.clone()));
+                dedup_preserve_order(&mut values);
                 Some(InListCondition {
                     column: condition.column.clone(),
                     values,
+                    pruned_on_open: false,
                 })
             })
             .collect();
     }
 
     Vec::new()
+}
+
+/// Returns the conditions of `struct(fields) IN (values)`.
+///
+/// A row matches if its tuple of fields equals one of the tuples in `values`. Hence, each field
+/// that is a column is restricted to the values of this field in the tuples. Fields that are not
+/// columns are ignored.
+///
+/// A column with a null value in any tuple has no condition. Struct equality may consider null
+/// fields equal, while an equality filter on the column never matches null.
+fn struct_in_list_conditions(
+    fields: &[Arc<dyn PhysicalExpr>],
+    values: &[ScalarValue],
+) -> Vec<InListCondition> {
+    // The fields of each tuple. A null tuple never matches.
+    let Some(tuples) = values
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(|value| match value {
+            ScalarValue::Struct(array) if array.num_columns() == fields.len() => {
+                Some(array.columns())
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, field)| {
+            let column = field.downcast_ref::<Column>()?;
+            let mut values = tuples
+                .iter()
+                .map(|tuple| ScalarValue::try_from_array(tuple[idx].as_ref(), 0).ok())
+                .collect::<Option<Vec<_>>>()?;
+            if values.iter().any(ScalarValue::is_null) {
+                return None;
+            }
+            dedup_preserve_order(&mut values);
+            Some(InListCondition {
+                column: column.name().to_owned(),
+                values,
+                pruned_on_open: false,
+            })
+        })
+        .collect()
+}
+
+fn dedup_preserve_order(values: &mut Vec<ScalarValue>) {
+    let mut seen = HashSet::new();
+    values.retain(|value| seen.insert(value.clone()));
 }
 
 fn is_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
@@ -605,12 +727,12 @@ fn component_of_column(column: &str) -> Option<QuadComponent> {
         .find(|component| component.column_name() == column)
 }
 
-/// Returns the average number of rows per page of the `column` in the files of the `scan`.
+/// Returns the number of pages of the `column` that the `scan` reads.
 ///
 /// The metadata of the files has been loaded while planning the scan, so it is usually served
-/// from the metadata cache. The pages are taken from the offset index. If a file has no (loaded)
-/// offset index, its row groups are used instead, which overestimates the rows per page.
-async fn rows_per_page(
+/// from the metadata cache. The rows of each file are restricted by the access plan of its eager
+/// pruning, if any.
+async fn count_pages(
     state: &SessionState,
     scan: &DataSourceExec,
     column: &str,
@@ -623,49 +745,105 @@ async fn rows_per_page(
     let fetcher = ParquetMetadataFetcher::new(state, store);
     let schema = Arc::clone(config.file_schema());
 
-    let (mut rows, mut pages) = (0usize, 0usize);
+    let mut pages = 0;
     for file in planned_files(scan) {
         let metadata = fetcher
-            .fetch(&file.object_meta, PageIndexPolicy::Skip)
+            .fetch(&file.object_meta, PageIndexPolicy::Optional)
             .await?;
-        let (file_rows, file_pages) = count_rows_and_pages(&metadata, &schema, column);
-        rows += file_rows;
-        pages += file_pages;
+        pages += count_file_pages(
+            &metadata,
+            &schema,
+            column,
+            file.extension::<ParquetAccessPlan>(),
+        );
     }
-    Ok(rows.div_ceil(pages.max(1)).max(1))
+    Ok(pages)
 }
 
-/// Returns the number of rows and pages of the `column` in a file. Without an offset index for the
-/// column, each row group counts as a single page.
-fn count_rows_and_pages(
+/// Returns the number of pages of the `column` in a file that contain rows selected by the
+/// `access_plan` (all rows if [`None`]). Without an offset index for the column, each row group
+/// with selected rows counts as a single page.
+#[expect(clippy::single_range_in_vec_init)]
+fn count_file_pages(
     metadata: &ParquetMetaData,
     schema: &datafusion::arrow::datatypes::Schema,
     column: &str,
-) -> (usize, usize) {
+    access_plan: Option<&ParquetAccessPlan>,
+) -> usize {
     let leaf = parquet_column(metadata.file_metadata().schema_descr(), schema, column)
         .map(|(idx, _)| idx);
-    let mut rows = 0;
     let mut pages = 0;
     for (rg_idx, row_group) in metadata.row_groups().iter().enumerate() {
-        rows += usize::try_from(row_group.num_rows()).unwrap_or(0);
-        let num_pages = leaf
+        let num_rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
+        let selected = match access_plan.and_then(|plan| plan.inner().get(rg_idx)) {
+            None | Some(RowGroupAccess::Scan) => vec![0..num_rows],
+            Some(RowGroupAccess::Skip) => Vec::new(),
+            Some(RowGroupAccess::Selection(selection)) => selected_ranges(selection),
+        };
+        if selected.is_empty() {
+            continue;
+        }
+        let locations = leaf
             .and_then(|leaf| metadata.offset_index()?.get(rg_idx)?.get(leaf))
-            .map(|offset_index| offset_index.page_locations().len())
-            .filter(|num_pages| *num_pages > 0);
-        pages += num_pages.unwrap_or(1);
+            .map(|offset_index| offset_index.page_locations().as_slice())
+            .filter(|locations| !locations.is_empty());
+        pages += match locations {
+            Some(locations) => {
+                let first_rows = locations
+                    .iter()
+                    .map(|l| usize::try_from(l.first_row_index).unwrap_or(0))
+                    .collect::<Vec<_>>();
+                count_overlapping_pages(&first_rows, num_rows, &selected)
+            }
+            None => 1,
+        };
     }
-    (rows, pages)
+    pages
+}
+
+/// Returns the (sorted, non-empty) row ranges selected by the `selection`.
+fn selected_ranges(selection: &RowSelection) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut row = 0;
+    for selector in selection.iter() {
+        if !selector.skip && selector.row_count > 0 {
+            ranges.push(row..row + selector.row_count);
+        }
+        row += selector.row_count;
+    }
+    ranges
+}
+
+/// Returns the number of pages that overlap with the (sorted, non-empty) `ranges`. The pages start
+/// at the rows `first_rows` (sorted), and the last page ends at `num_rows`.
+fn count_overlapping_pages(
+    first_rows: &[usize],
+    num_rows: usize,
+    ranges: &[Range<usize>],
+) -> usize {
+    let mut count = 0;
+    let mut range = 0;
+    for (page, &start) in first_rows.iter().enumerate() {
+        let end = first_rows.get(page + 1).copied().unwrap_or(num_rows);
+        while range < ranges.len() && ranges[range].end <= start {
+            range += 1;
+        }
+        if range < ranges.len() && ranges[range].start < end {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::common::DFSchema;
-    use datafusion::datasource::physical_plan::parquet::PagePruningAccessPlanFilter;
-    use datafusion::logical_expr::execution_props::ExecutionProps;
-    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion::physical_expr::create_physical_expr;
+    use crate::sorted_pruning::SimpleFilter;
+    use datafusion::arrow::array::{ArrayRef, StringArray, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datafusion::config::ConfigOptions;
+    use datafusion::functions::core::r#struct as struct_func;
+    use datafusion::parquet::arrow::arrow_reader::RowSelector;
     use datafusion::physical_expr::expressions::{col, lit};
 
     fn schema() -> Schema {
@@ -692,42 +870,64 @@ mod tests {
         InListCondition {
             column: column.to_owned(),
             values: values.iter().map(|v| ScalarValue::from(*v)).collect(),
+            pruned_on_open: false,
         }
     }
 
-    /// Returns the number of predicates that DataFusion's page pruning uses from `filter`.
-    fn page_pruning_predicates(filter: &Expr) -> usize {
-        let schema = Arc::new(schema());
-        let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
-        let expr = create_physical_expr(
-            filter,
-            &df_schema,
-            &ExecutionProps::new(),
-            &PhysicalPlanningContext::default(),
-        )
-        .unwrap();
-        PagePruningAccessPlanFilter::new(&expr, schema).filter_number()
+    #[test]
+    fn selected_ranges_skips_unselected_rows() {
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(2),
+            RowSelector::select(3),
+            RowSelector::skip(1),
+            RowSelector::select(0),
+            RowSelector::select(4),
+        ]);
+        assert_eq!(selected_ranges(&selection), vec![2..5, 6..10]);
     }
 
     #[test]
-    fn lookup_filter_prunes_pages_for_many_values() {
+    #[expect(clippy::single_range_in_vec_init)]
+    fn counts_each_overlapping_page_once() {
+        // Pages: 0..10, 10..20, 20..30, 30..35.
+        let first_rows = [0, 10, 20, 30];
+        assert_eq!(count_overlapping_pages(&first_rows, 35, &[0..35]), 4);
+        // Two ranges in the same page.
+        assert_eq!(count_overlapping_pages(&first_rows, 35, &[1..2, 5..6]), 1);
+        // A range spanning two pages, and a range in the last page.
+        assert_eq!(
+            count_overlapping_pages(&first_rows, 35, &[9..11, 34..35]),
+            3
+        );
+        // Ranges at the page boundaries.
+        assert_eq!(count_overlapping_pages(&first_rows, 35, &[10..20]), 1);
+        assert_eq!(count_overlapping_pages(&first_rows, 35, &[]), 0);
+    }
+
+    #[test]
+    fn lookup_filter_is_a_simple_filter_for_many_values_and_columns() {
         let values = (0..40)
             .map(|i| ScalarValue::from(format!("v{i:02}")))
             .collect::<Vec<_>>();
-        // An IN list with more than 20 values is not used for pruning.
-        let in_list = datafusion::logical_expr::col("subject").in_list(
-            values
-                .iter()
-                .cloned()
-                .map(datafusion::logical_expr::lit)
-                .collect(),
-            false,
-        );
-        assert_eq!(page_pruning_predicates(&in_list), 0);
-        assert_eq!(
-            page_pruning_predicates(&lookup_filter("subject", values)),
-            1
-        );
+        let objects = vec![ScalarValue::from("o1"), ScalarValue::from("o2")];
+        let condition = |values| InListCondition {
+            column: String::new(),
+            values,
+            pruned_on_open: false,
+        };
+        let filter = lookup_filter(&[
+            (QuadComponent::Subject, condition(values)),
+            (QuadComponent::Object, condition(objects)),
+        ]);
+        let filter = SimpleFilter::try_new(&filter, &schema()).expect("simple filter");
+        assert!(!filter.has_residual());
+        let mut sizes = filter
+            .literal_guarantees()
+            .iter()
+            .map(|(_, values)| values.len())
+            .collect::<Vec<_>>();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [2, 40]);
     }
 
     #[test]
@@ -745,7 +945,22 @@ mod tests {
         ));
         assert_eq!(
             in_list_conditions(&expr),
-            vec![condition("subject", &["a", "b"])]
+            vec![InListCondition {
+                pruned_on_open: true,
+                ..condition("subject", &["a", "b"])
+            }]
+        );
+    }
+
+    #[test]
+    fn datafusion_does_not_prune_with_long_in_lists() {
+        let values = (0..=DATAFUSION_MAX_IN_LIST_SIZE)
+            .map(|i| format!("v{i:02}"))
+            .collect::<Vec<_>>();
+        let values = values.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            in_list_conditions(&in_list("subject", &values)),
+            vec![condition("subject", &values)]
         );
     }
 
@@ -807,5 +1022,111 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(in_list_conditions(&case), vec![]);
+    }
+
+    fn struct_in_list(
+        fields: Vec<Arc<dyn PhysicalExpr>>,
+        rows: &[(&str, Option<&str>)],
+    ) -> Arc<dyn PhysicalExpr> {
+        let schema = schema();
+        let struct_fields: Fields = (0..fields.len())
+            .map(|i| Field::new(format!("c{i}"), DataType::Utf8, true))
+            .collect();
+        let return_field = Arc::new(Field::new(
+            "struct",
+            DataType::Struct(struct_fields.clone()),
+            true,
+        ));
+        let struct_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "struct",
+            struct_func(),
+            fields,
+            return_field,
+            Arc::new(ConfigOptions::default()),
+        ));
+        let c0: ArrayRef =
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|(a, _)| *a)));
+        let c1: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|(_, b)| *b)));
+        let struct_array: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::clone(&struct_fields[0]), c0),
+            (Arc::clone(&struct_fields[1]), c1),
+        ]));
+        Arc::new(
+            InListExpr::try_new_from_array(struct_expr, struct_array, false, &schema)
+                .unwrap(),
+        )
+    }
+
+    fn subject_object_in_list(rows: &[(&str, Option<&str>)]) -> Arc<dyn PhysicalExpr> {
+        let schema = schema();
+        struct_in_list(
+            vec![
+                col("subject", &schema).unwrap(),
+                col("object", &schema).unwrap(),
+            ],
+            rows,
+        )
+    }
+
+    #[test]
+    fn extracts_in_list_from_struct() {
+        let expr = subject_object_in_list(&[
+            ("a", Some("x")),
+            ("b", Some("x")),
+            ("c", Some("y")),
+        ]);
+        assert_eq!(
+            in_list_conditions(&expr),
+            vec![
+                condition("subject", &["a", "b", "c"]),
+                condition("object", &["x", "y"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn struct_in_list_ignores_non_columns_and_null_fields() {
+        let with_null = subject_object_in_list(&[("a", Some("x")), ("b", None)]);
+        assert_eq!(
+            in_list_conditions(&with_null),
+            vec![condition("subject", &["a", "b"])]
+        );
+
+        let schema = schema();
+        let with_literal = struct_in_list(
+            vec![col("subject", &schema).unwrap(), lit("const")],
+            &[("a", Some("const")), ("b", Some("const"))],
+        );
+        assert_eq!(
+            in_list_conditions(&with_literal),
+            vec![condition("subject", &["a", "b"])]
+        );
+    }
+
+    #[test]
+    fn unions_struct_in_lists_of_partitioned_case() {
+        let schema = schema();
+        let case: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                Some(col("object", &schema).unwrap()),
+                vec![
+                    (
+                        lit(0u64),
+                        subject_object_in_list(&[("a", Some("x")), ("b", Some("x"))]),
+                    ),
+                    (lit(1u64), lit(false)),
+                    (lit(2u64), subject_object_in_list(&[("c", Some("y"))])),
+                ],
+                Some(lit(false)),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            in_list_conditions(&case),
+            vec![
+                condition("subject", &["a", "b", "c"]),
+                condition("object", &["x", "y"]),
+            ]
+        );
     }
 }
