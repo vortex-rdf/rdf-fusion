@@ -26,7 +26,7 @@ ex:a { ex:a ex:p ex:b }
 ex:g2 { ex:c ex:p ex:d }
 "#;
 
-const QUERIES: [&str; 17] = [
+const QUERIES: [&str; 18] = [
     "ASK { ?s ?p ?o }",
     "ASK { <http://ex/nope> ?p ?o }",
     "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
@@ -41,6 +41,8 @@ const QUERIES: [&str; 17] = [
     "SELECT ?o WHERE { ?s <http://ex/p> ?o } ORDER BY ?o",
     "SELECT ?s ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 }",
     "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }",
+    // `_:s` is not `?s`: they are different columns, not an equality.
+    "SELECT ?s WHERE { ?s <http://ex/p> _:s }",
     // These run on scans split into several partitions (see `stores`).
     "SELECT ?s ?o ?o2 WHERE { ?s <http://ex/p> ?o . ?o <http://ex/p> ?o2 }",
     "SELECT DISTINCT ?p WHERE { ?s ?p ?o }",
