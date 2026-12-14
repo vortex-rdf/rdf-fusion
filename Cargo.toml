@@ -64,7 +64,7 @@ url = "2.5"
 uuid = "1.29"
 quick_cache = "0.7"
 redb = "5.0"
-vortex-rdf-core = "0.15"
+vortex-rdf-core = "0.16"
 # Without its `arrow` feature: Vortex builds against a newer arrow major than
 # the DataFusion release here (deltalake pins it), so code buffers reach arrow
 # as `bytes::Bytes`, a type both sides share (see storage-vortex's convert.rs).
@@ -254,7 +254,3 @@ unused_qualifications = "deny"
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
-
-[patch.crates-io]
-vortex-rdf-core = { path = "../vortex-rdf/core" }
-vortex-rdf-encoded-search = { path = "../vortex-rdf/encoded-search" }
