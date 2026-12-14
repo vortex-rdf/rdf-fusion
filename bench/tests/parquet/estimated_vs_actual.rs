@@ -37,7 +37,7 @@ async fn test_estimated_bytes_without_bloom_filters() {
     +-----------------------+-----------+-----------+---------+----------+
     | bound-subject         | 10        | 2882052   | 1567757 | 183.83%  |
     +-----------------------+-----------+-----------+---------+----------+
-    | bound-predicate       | 5930      | 693756    | 693488  | 100.04%  |
+    | bound-predicate       | 5930      | 693756    | 693079  | 100.10%  |
     +-----------------------+-----------+-----------+---------+----------+
     | bound-object          | 47        | 1590121   | 1549947 | 102.59%  |
     +-----------------------+-----------+-----------+---------+----------+
@@ -60,7 +60,7 @@ async fn test_estimated_bytes_with_bloom_filters() {
     +-----------------------+-----------+-----------+---------+---------+
     | bound-subject         | 10        | 1545129   | 1475461 | 104.72% |
     +-----------------------+-----------+-----------+---------+---------+
-    | bound-predicate       | 5930      | 693756    | 693488  | 100.04% |
+    | bound-predicate       | 5930      | 693756    | 693079  | 100.10% |
     +-----------------------+-----------+-----------+---------+---------+
     | bound-object          | 47        | 84060     | 73300   | 114.68% |
     +-----------------------+-----------+-----------+---------+---------+
@@ -174,7 +174,8 @@ async fn estimated_vs_actual_table(bloom_filters: bool) -> String {
         .extensions
         .insert(RdfFusionOptions::default());
 
-    let context = RdfFusionContextBuilder::new(Arc::new(storage))
+    let context = RdfFusionContextBuilder::new()
+        .with_storage(Arc::new(storage))
         .with_session_config(Some(session_config))
         .with_runtime_env(Some(Arc::clone(
             &base_store.context().session_context().runtime_env(),

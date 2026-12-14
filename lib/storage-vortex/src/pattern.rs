@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(variable.subject, None);
         assert_eq!(
             variable.outputs,
-            vec![out(QuadColumn::S, "b1"), out(QuadColumn::O, "o")]
+            vec![out(QuadColumn::S, "_:b1"), out(QuadColumn::O, "o")]
         );
     }
 

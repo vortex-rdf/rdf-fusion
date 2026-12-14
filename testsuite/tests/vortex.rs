@@ -4,12 +4,10 @@ use futures::StreamExt;
 use rdf_fusion::common::RdfFormat;
 use rdf_fusion::execution::RdfFusionContextBuilder;
 use rdf_fusion::execution::results::QueryResults;
-use rdf_fusion::storage::memory::MemoryQuadStorage;
 use rdf_fusion::storage::rdf_files::RdfFileScanOptions;
 use rdf_fusion::storage::vortex::VortexOpenMode;
 use rdf_fusion::store::Store;
 use rdf_fusion_testsuite::store_factories::vortex_store_from_quads;
-use std::sync::Arc;
 use vortex_rdf_core::IndexType;
 
 const DATA_TRIG: &str = r#"
@@ -57,11 +55,11 @@ const LIMIT_QUERIES: [&str; 2] = [
 
 /// Builds a vortex store and a memory store over the same quads.
 async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
-    let context = RdfFusionContextBuilder::new(Arc::new(MemoryQuadStorage::new()))
+    let memory: Store = RdfFusionContextBuilder::new()
+        .in_memory()
         .with_single_partition_session_config()
-        .build()
+        .try_into()
         .unwrap();
-    let memory = Store::new(context);
     memory
         .load_from_reader(
             std::io::Cursor::new(trig.as_bytes().to_vec()),
@@ -81,7 +79,7 @@ async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
         vec![IndexType::SecondaryByCopy],
         VortexOpenMode::FileBacked,
         partitions,
-        None,
+        RdfFusionContextBuilder::new(),
     )
     .await
     .unwrap();

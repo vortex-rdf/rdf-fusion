@@ -1,43 +1,53 @@
 use crate::engine::RdfFusionContext;
+use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::SessionConfig;
 use rdf_fusion_common::DFResult;
 use rdf_fusion_common::config::RdfFusionOptions;
-use rdf_fusion_encoding::typed_family::TypedFamilyEncoding;
+use rdf_fusion_common::memory::{MemoryFraction, saturating_bytes};
+use rdf_fusion_encoding::typed_family::{TypedFamilyEncoding, TypedFamilyRef};
 use rdf_fusion_extensions::storage::QuadStorage;
+use rdf_fusion_extensions::{FnAggregateUDF, FnScalarUDF};
+use rdf_fusion_storage::memory::MemoryQuadStorage;
+use std::iter::once;
 use std::sync::Arc;
 use url::Url;
 
 /// A builder for creating a new [`RdfFusionContext`] instance.
-///
-/// This builder is not in the `rdf-fusion-execution` crate because it should also have access to,
-/// for example, the storage implementation such that we can create a sensible default.
 pub struct RdfFusionContextBuilder {
-    quad_storage: Arc<dyn QuadStorage>,
+    storage: Option<Arc<dyn QuadStorage>>,
     session_config: Option<SessionConfig>,
     query_runtime: Option<Arc<RuntimeEnv>>,
     register_in_memory_store: bool,
+    scalar_functions: Vec<FnScalarUDF>,
+    aggregate_functions: Vec<FnAggregateUDF>,
+    typed_families: Vec<TypedFamilyRef>,
+}
+
+impl Default for RdfFusionContextBuilder {
+    fn default() -> Self {
+        Self::new().with_single_partition_session_config()
+    }
 }
 
 impl RdfFusionContextBuilder {
-    /// Creates a new builder with the given quad storage.
-    pub fn new(quad_storage: Arc<dyn QuadStorage>) -> Self {
+    /// Creates a new builder.
+    pub fn new() -> Self {
         Self {
-            quad_storage,
+            storage: None,
             session_config: None,
             query_runtime: None,
             register_in_memory_store: true,
+            scalar_functions: Vec::new(),
+            aggregate_functions: Vec::new(),
+            typed_families: Vec::new(),
         }
     }
 
-    /// Creates a new builder with the given quad storage and loads the config from the environment.
-    pub fn new_from_env(quad_storage: Arc<dyn QuadStorage>) -> DFResult<Self> {
-        Ok(Self {
-            quad_storage,
-            session_config: Some(session_config_from_env_for_rdf_fusion()?),
-            query_runtime: None,
-            register_in_memory_store: true,
-        })
+    /// Creates a new builder and loads its [`SessionConfig`] from the environment.
+    pub fn new_from_env() -> DFResult<Self> {
+        Ok(Self::new()
+            .with_session_config(Some(session_config_from_env_for_rdf_fusion()?)))
     }
 
     /// Sets the DataFusion [`SessionConfig`] for this RDF Fusion instance.
@@ -54,11 +64,11 @@ impl RdfFusionContextBuilder {
         apply_rdf_fusion_parquet_defaults(&mut session_config);
         let options = session_config.options_mut();
         options.execution.parquet.pushdown_filters = true;
-        // The BGP planner orders the joins itself (see `session_config_from_env_for_rdf_fusion`).
+        // The BGP planner orders the inner joins itself (see
+        // `session_config_from_env_for_rdf_fusion`).
         options.optimizer.join_reordering = false;
-        // DataFusion compares the IN-list array's allocated capacity against this limit; the 128 KB
-        // default is too small for multi-column struct IN lists, so raise it to 1 MiB.
-        options.optimizer.hash_join_inlist_pushdown_max_size = 1024 * 1024;
+        options.optimizer.hash_join_inlist_pushdown_max_size =
+            HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE;
         self.with_session_config(Some(session_config))
     }
 
@@ -69,18 +79,72 @@ impl RdfFusionContextBuilder {
         self
     }
 
+    /// Sets the storage backend of this RDF Fusion instance.
+    pub fn with_storage(mut self, storage: Arc<dyn QuadStorage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Creates a simple in-memory storage for small datasets (e.g., in tests).
+    ///
+    /// The storage keeps all quads in an indexed in-memory dataset. It is not designed for large
+    /// datasets. See [`MemoryQuadStorage`] for details.
+    ///
+    /// For larger datasets, use [`Self::with_storage`] with a scalable storage (e.g., the Delta
+    /// Lake storage).
+    pub fn in_memory(self) -> Self {
+        self.with_storage(Arc::new(MemoryQuadStorage::new()))
+    }
+
     /// Sets whether an in-memory object store should be registered.
-    pub fn with_register_in_memory_store(
-        mut self,
-        register_in_memory_store: bool,
-    ) -> Self {
+    ///
+    /// This in-memory store is used by the Parquet and DeltaQuads storage backends.
+    ///
+    /// Enabled by default.
+    pub fn with_in_memory_object_store(mut self, register_in_memory_store: bool) -> Self {
         self.register_in_memory_store = register_in_memory_store;
         self
     }
 
-    /// Consumes the builder to create the Store
+    /// Add extra [typed families](rdf_fusion_encoding::typed_family::TypedFamily) to this RDF Fusion instance.
+    ///
+    /// This controls the types of [`TypedFamily`](rdf_fusion_encoding::typed_family::TypedFamily) RDF Fusion is
+    /// able to process, e.g. [`DateTime`](rdf_fusion_encoding::typed_family::DateTimeFamily).
+    ///
+    /// # Important
+    /// The [default families](TypedFamilyEncoding::default_families) are always registered and must not
+    /// be supplied as argument to this method.
+    pub fn with_typed_families(mut self, families: Vec<TypedFamilyRef>) -> Self {
+        self.typed_families.extend(families);
+        self
+    }
+
+    /// Add extra scalar functions to this RDF Fusion instance.
+    ///
+    /// This is mostly useful for users seeking to integrate their functions with RDF Fusion.
+    ///
+    /// # Important
+    /// The default scalar functions are always registered and must not
+    /// be supplied as argument to this method.
+    pub fn with_scalar_functions(mut self, functions: Vec<FnScalarUDF>) -> Self {
+        self.scalar_functions.extend(functions);
+        self
+    }
+
+    /// Add extra aggregate functions to this RDF Fusion instance.
+    ///
+    /// This is mostly useful for users seeking to integrate their functions with RDF Fusion.
+    ///
+    /// # Important
+    /// The default aggregate functions are always registered and must not
+    /// be supplied as argument to this method.
+    pub fn with_aggregate_functions(mut self, functions: Vec<FnAggregateUDF>) -> Self {
+        self.aggregate_functions.extend(functions);
+        self
+    }
+
+    /// Consumes the builder to create the [`RdfFusionContext`].
     pub fn build(self) -> DFResult<RdfFusionContext> {
-        let typed_family_encoding = Arc::new(TypedFamilyEncoding::default());
         let mut session_config = match self.session_config {
             None => session_config_from_env_for_rdf_fusion()?,
             Some(session_config) => session_config,
@@ -100,7 +164,7 @@ impl RdfFusionContextBuilder {
         }
 
         let query_runtime = self.query_runtime.unwrap_or_else(|| {
-            RuntimeEnvBuilder::default()
+            default_runtime_env_builder()
                 .build_arc()
                 .expect("Default runtime env")
         });
@@ -120,14 +184,47 @@ impl RdfFusionContextBuilder {
             }
         }
 
-        Ok(RdfFusionContext::new(
-            session_config,
-            query_runtime,
-            self.quad_storage,
-            typed_family_encoding,
-        ))
+        // Ensure the unknown family is always last.
+        let families = {
+            let mut default_families = TypedFamilyEncoding::default_families();
+            let unknown_family = default_families
+                .pop()
+                .expect("default families should exist");
+            default_families
+                .into_iter()
+                .chain(self.typed_families)
+                .chain(once(unknown_family))
+                .collect()
+        };
+
+        let encoding = Arc::new(TypedFamilyEncoding::new_with_families(families)?);
+
+        let storage = self
+            .storage
+            .unwrap_or_else(|| Arc::new(MemoryQuadStorage::new()));
+
+        let ctx = RdfFusionContext::new(session_config, query_runtime, storage, encoding);
+
+        // Register custom functions.
+        let registry = ctx.functions();
+        for udf in self.scalar_functions {
+            registry.register_udf(udf(ctx.encodings().clone()))?;
+        }
+        for udaf in self.aggregate_functions {
+            registry.register_udaf(udaf(ctx.encodings().clone()))?;
+        }
+
+        Ok(ctx)
     }
 }
+
+/// The limit of the memory of an IN list that a hash join pushes into its probe side (1 MiB).
+///
+/// DataFusion compares the allocated capacity of the IN list's array against this limit. Its
+/// default (128 KiB) is too small for the IN lists of multi-column joins, which contain structs of
+/// RDF terms. Without an IN list, the probe side only gets the range of the build side, which
+/// prunes less (e.g., when looking up the values in another quad table).
+const HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE: usize = 1024 * 1024;
 
 /// Loads a [`SessionConfig`] from the environment with RDF Fusion defaults and [`RdfFusionOptions`]
 /// installed.
@@ -135,18 +232,16 @@ pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     let mut session_config = SessionConfig::from_env()?;
 
     // The BGP planner orders the joins (and chooses their build sides) itself. Swapping the
-    // inputs of the joins based on DataFusion's statistics is disabled by default.
+    // inputs of all joins based on DataFusion's statistics is disabled by default. The inputs of
+    // non-inner joins are still swapped (see `FastJoinSelection`).
     if std::env::var("DATAFUSION_OPTIMIZER_JOIN_REORDERING").is_err() {
         session_config.options_mut().optimizer.join_reordering = false;
     }
-    // DataFusion compares the IN-list array's allocated capacity against this limit; the 128 KB
-    // default is too small for multi-column struct IN lists, so raise it to 1 MiB unless
-    // overridden by the environment.
     if std::env::var("DATAFUSION_OPTIMIZER_HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE").is_err() {
         session_config
             .options_mut()
             .optimizer
-            .hash_join_inlist_pushdown_max_size = 1024 * 1024;
+            .hash_join_inlist_pushdown_max_size = HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE;
     }
     apply_rdf_fusion_parquet_defaults(&mut session_config);
 
@@ -158,12 +253,54 @@ pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     Ok(session_config)
 }
 
+/// The memory of the Parquet metadata cache: 5% of the system's memory, between 64 MiB and 8 GiB.
+///
+/// The cache holds the metadata of the Parquet files, including their page indexes. With the
+/// default page size ([`DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT`]), the page indexes of the three quad
+/// tables of 1B quads take about 150 MiB. Queries must not reload the metadata from the files,
+/// which is the case if the cache is too small for the metadata of all files.
+const METADATA_CACHE_MEMORY: MemoryFraction = MemoryFraction {
+    fraction: 0.05,
+    min: 64 * 1024 * 1024,
+    max: saturating_bytes(8 * 1024 * 1024 * 1024),
+};
+
+/// Returns the default size of DataFusion's metadata cache in bytes, which is sized based on the
+/// system's memory.
+pub fn default_metadata_cache_limit() -> usize {
+    METADATA_CACHE_MEMORY.bytes()
+}
+
+/// Returns a [`RuntimeEnvBuilder`] with RDF Fusion's defaults.
+///
+/// Compared to DataFusion's defaults, the metadata cache is larger (see
+/// [`default_metadata_cache_limit`]), such that the metadata of large graphs stays cached.
+pub fn default_runtime_env_builder() -> RuntimeEnvBuilder {
+    RuntimeEnvBuilder::new().with_cache_manager(
+        CacheManagerConfig::default()
+            .with_metadata_cache_limit(default_metadata_cache_limit()),
+    )
+}
+
+/// The default number of rows of a data page in Parquet files.
+///
+/// Larger pages make the page indexes smaller, but selective lookups read more rows. With 4096
+/// rows, the page indexes of 1B quads in three quad tables take about 150 MiB, which fits into
+/// the default metadata cache of machines with 8 GiB of memory or more. Compared to pages of 1024
+/// rows, the point lookups of BSBM Explore (10k products) need about 40% more instructions.
+pub const DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT: usize = 4 * 1024;
+
+/// The default number of rows of a row group in Parquet files.
+pub const DEFAULT_MAX_ROW_GROUP_SIZE: usize = 256 * 1024;
+
 /// Applies RDF Fusion's defaults for writing Parquet files to the `session_config`.
 ///
 /// An option is only changed if it has not been set via its environment variable (e.g.,
 /// `DATAFUSION_EXECUTION_PARQUET_MAX_ROW_GROUP_SIZE`). The defaults differ from DataFusion's
 /// defaults as follows:
-/// - Smaller pages and row groups allow more fine-grained pruning for selective lookups.
+/// - Smaller pages and row groups allow more fine-grained pruning for selective lookups. They are
+///   still large enough to keep the metadata of graphs with billions of quads small (see
+///   [`DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT`] and [`DEFAULT_MAX_ROW_GROUP_SIZE`]).
 /// - Longer statistics, as IRIs often share long prefixes.
 /// - Bloom filters are written, with a number of distinct values that fits the row group size.
 pub fn apply_rdf_fusion_parquet_defaults(session_config: &mut SessionConfig) {
@@ -173,10 +310,10 @@ pub fn apply_rdf_fusion_parquet_defaults(session_config: &mut SessionConfig) {
     let parquet = &mut session_config.options_mut().execution.parquet;
 
     if is_unset("DATA_PAGE_ROW_COUNT_LIMIT") {
-        parquet.data_page_row_count_limit = 1024;
+        parquet.data_page_row_count_limit = DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT;
     }
     if is_unset("MAX_ROW_GROUP_SIZE") {
-        parquet.max_row_group_size = 32 * 1024;
+        parquet.max_row_group_size = DEFAULT_MAX_ROW_GROUP_SIZE;
     }
     if is_unset("STATISTICS_TRUNCATE_LENGTH") {
         parquet.statistics_truncate_length = Some(256);

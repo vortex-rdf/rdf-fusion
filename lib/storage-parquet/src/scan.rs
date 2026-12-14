@@ -5,19 +5,20 @@ use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{
     OrderingRequirements, PhysicalSortExpr, ScalarFunctionExpr,
 };
 use datafusion::physical_plan::EmptyRecordBatchStream;
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterDescription, FilterPushdownPhase,
-    FilterPushdownPropagation, PushedDown,
+    ChildFilterPushdownResult, ChildPushdownResult, FilterDescription,
+    FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, Metric, MetricValue, MetricsSet,
 };
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan,
@@ -36,6 +37,38 @@ use std::sync::Arc;
 pub(crate) const BYTES_SCANNED_PLANNING: &str = "bytes_scanned_planning";
 /// The bytes read while planning the alternative scan of a quad table switch.
 const SWITCH_BYTES_SCANNED_PLANNING: &str = "switch_bytes_scanned_planning";
+/// The time spent deciding whether to switch the quad table (see `QuadTableSwitch`).
+const SWITCH_DECISION_TIME: &str = "switch_decision_time";
+
+/// A filter pushed down into a [`ParquetQuadScanExec`] from a parent operator.
+#[derive(Debug, Clone)]
+pub(crate) struct PushedFilter {
+    phase: FilterPushdownPhase,
+    filter: Arc<dyn PhysicalExpr>,
+    /// Whether the planned scan reported [`PushedDown::Yes`] for this filter, meaning the parent
+    /// operator may have removed it.
+    required: bool,
+}
+
+/// A change of a [`ParquetQuadScanExec`] by a parent operator after planning.
+///
+/// The pushdowns are recorded in their order, such that the alternative scan of a quad table
+/// switch can replay them (see [`ParquetQuadScanExec::apply_pushdowns`]). The order matters, as a
+/// filter that is pushed after a projection refers to the columns of the projection.
+#[derive(Debug, Clone)]
+pub(crate) enum Pushdown {
+    /// A filter pushed into the scan.
+    Filter(PushedFilter),
+    /// A projection swapped into the scan (e.g., renaming the columns of a subquery).
+    Projection(Vec<ProjectionExpr>),
+}
+
+impl Pushdown {
+    /// Returns whether this is a dynamic filter.
+    pub(crate) fn is_dynamic_filter(&self) -> bool {
+        matches!(self, Pushdown::Filter(pushed) if pushed.filter.is::<DynamicFilterPhysicalExpr>())
+    }
+}
 
 /// A physical execution plan for scanning quads in Parquet files.
 ///
@@ -49,13 +82,15 @@ const SWITCH_BYTES_SCANNED_PLANNING: &str = "switch_bytes_scanned_planning";
 /// time, once the dynamic filter of a hash join restricts a column to a few values (see
 /// `QuadTableSwitch`). Then, the execution metrics of the alternative scan are reported instead
 /// of the ones of the planned scan. In addition, `switch_bytes_scanned_planning` reports the bytes
-/// read while planning the alternative scan.
+/// read while planning the alternative scan, and `switch_decision_time` reports the time spent
+/// deciding whether to switch (including planning the alternative scan).
 #[derive(Debug, Clone)]
 pub struct ParquetQuadScanExec {
     quad_pattern: QuadPattern,
     inner: Arc<DataSourceExec>,
     planning_metrics: ExecutionPlanMetricsSet,
     quad_table_switch: Option<QuadTableSwitch>,
+    pushdowns: Vec<Pushdown>,
 }
 
 impl ParquetQuadScanExec {
@@ -70,6 +105,7 @@ impl ParquetQuadScanExec {
             inner,
             planning_metrics,
             quad_table_switch,
+            pushdowns: Vec::new(),
         })
     }
 
@@ -78,9 +114,66 @@ impl ParquetQuadScanExec {
         &self.quad_pattern
     }
 
-    /// Provides access to the underlying execution plan that implements the actual scan.
-    pub(crate) fn inner_scan(&self) -> &Arc<DataSourceExec> {
+    /// Returns the inner [`DataSourceExec`].
+    pub fn inner_scan(&self) -> &Arc<DataSourceExec> {
         &self.inner
+    }
+
+    /// Returns the pushdowns from parent operators into this scan, in their order.
+    pub(crate) fn pushdowns(&self) -> &[Pushdown] {
+        &self.pushdowns
+    }
+
+    /// Re-applies `pushdowns` onto this scan, in their order. Returns [`None`] if a projection or
+    /// a required filter cannot be pushed down into this scan.
+    pub(crate) fn apply_pushdowns(
+        self: Arc<Self>,
+        pushdowns: &[Pushdown],
+        config: &ConfigOptions,
+    ) -> DFResult<Option<Arc<Self>>> {
+        let mut scan = self;
+        for pushdown in pushdowns {
+            let pushed = match pushdown {
+                Pushdown::Filter(pushed) => pushed,
+                Pushdown::Projection(exprs) => {
+                    let projection = ProjectionExec::try_new(
+                        exprs.iter().cloned(),
+                        Arc::clone(&scan) as Arc<dyn ExecutionPlan>,
+                    )?;
+                    let Some(swapped) = scan.try_swapping_with_projection(&projection)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(swapped) = swapped.downcast_ref::<Self>() else {
+                        return Ok(None);
+                    };
+                    scan = Arc::new(swapped.clone());
+                    continue;
+                }
+            };
+            let result = ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: Arc::clone(&pushed.filter),
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            };
+            let propagation =
+                scan.inner
+                    .handle_child_pushdown_result(pushed.phase, result, config)?;
+            if pushed.required
+                && !matches!(propagation.filters.first(), Some(PushedDown::Yes))
+            {
+                return Ok(None);
+            }
+            if let Some(updated) = propagation.updated_node {
+                let Some(wrapped) = scan.wrap_inner(updated) else {
+                    return Ok(None);
+                };
+                scan = wrapped;
+            }
+        }
+        Ok(Some(scan))
     }
 
     /// Returns the decision whether the scan switched to another quad table, if it has been made.
@@ -121,6 +214,7 @@ impl ParquetQuadScanExec {
                 .quad_table_switch
                 .as_ref()
                 .map(QuadTableSwitch::reset),
+            pushdowns: self.pushdowns.clone(),
         }))
     }
 }
@@ -274,6 +368,17 @@ impl ExecutionPlan for ParquetQuadScanExec {
                 .map_or(0, |value| value.as_usize());
             metrics.push(count_metric(SWITCH_BYTES_SCANNED_PLANNING, bytes));
         }
+        if let Some(switch) = &self.quad_table_switch
+            && decision.is_some()
+        {
+            metrics.push(Arc::new(Metric::new(
+                MetricValue::Time {
+                    name: SWITCH_DECISION_TIME.into(),
+                    time: switch.decision_time().clone(),
+                },
+                None,
+            )));
+        }
         Some(metrics)
     }
 
@@ -320,8 +425,11 @@ impl ExecutionPlan for ParquetQuadScanExec {
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let inner = self.inner.try_swapping_with_projection(projection)?;
         Ok(inner.and_then(|new_inner| {
-            self.wrap_inner(new_inner)
-                .map(|p| p as Arc<dyn ExecutionPlan>)
+            let mut wrapped = self.wrap_inner(new_inner)?.as_ref().clone();
+            wrapped
+                .pushdowns
+                .push(Pushdown::Projection(projection.expr().to_vec()));
+            Some(Arc::new(wrapped) as Arc<dyn ExecutionPlan>)
         }))
     }
 
@@ -369,11 +477,32 @@ impl ExecutionPlan for ParquetQuadScanExec {
         child_pushdown_result
             .parent_filters
             .retain(|f| !contains_udf(&f.filter));
+        let candidate_filters: Vec<_> = child_pushdown_result
+            .parent_filters
+            .iter()
+            .map(|f| Arc::clone(&f.filter))
+            .collect();
         let inner_propagation = self.inner.handle_child_pushdown_result(
             phase,
             child_pushdown_result,
             config,
         )?;
+
+        let new_pushdowns: Vec<Pushdown> = if inner_propagation.updated_node.is_some() {
+            candidate_filters
+                .into_iter()
+                .zip(&inner_propagation.filters)
+                .map(|(filter, pushed)| {
+                    Pushdown::Filter(PushedFilter {
+                        phase,
+                        filter,
+                        required: matches!(pushed, PushedDown::Yes),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut inner_filters_iter = inner_propagation.filters.into_iter();
         let final_filters = is_pushable
@@ -392,8 +521,13 @@ impl ExecutionPlan for ParquetQuadScanExec {
         let updated_node = match inner_propagation.updated_node {
             None => None,
             Some(node) => {
-                let wrapped = self.wrap_inner(node).expect("must be DataSourceExec");
-                Some(wrapped as Arc<dyn ExecutionPlan>)
+                let mut wrapped = self
+                    .wrap_inner(node)
+                    .expect("must be DataSourceExec")
+                    .as_ref()
+                    .clone();
+                wrapped.pushdowns.extend(new_pushdowns);
+                Some(Arc::new(wrapped) as Arc<dyn ExecutionPlan>)
             }
         };
 

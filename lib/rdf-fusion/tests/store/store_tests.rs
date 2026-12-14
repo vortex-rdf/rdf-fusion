@@ -15,6 +15,7 @@ use rdf_fusion_common::{
     BlankNode, GraphName, NamedNode, Quad, RdfDumpFormat, RdfFormat,
 };
 use rdf_fusion_encoding::{EncodingName, QuadStorageEncodingName};
+use rdf_fusion_execution::RdfFusionContextBuilder;
 use rdf_fusion_execution::sparql::QueryOptions;
 use rdf_fusion_storage::rdf_files::RdfFileScanOptions;
 use std::error::Error;
@@ -294,7 +295,11 @@ async fn test_limit_is_not_pushed_into_join_inputs() -> Result<(), Box<dyn Error
     // Uses the Delta Lake storage so that a limit pushed into its scans is detected as well.
     let storage =
         DeltaQuadsStorage::new_in_memory(QuadStorageEncodingName::ObjectId, vec![]).await;
-    let ctx = StoreTestContext::from_store(Store::with_storage(Arc::new(storage)));
+    let ctx = StoreTestContext::from_store(
+        RdfFusionContextBuilder::new()
+            .with_storage(Arc::new(storage))
+            .try_into()?,
+    );
     let p1 = NamedNode::new_unchecked("http://example.com/p1");
     let p2 = NamedNode::new_unchecked("http://example.com/p2");
     let o = NamedNode::new_unchecked("http://example.com/o");
@@ -331,5 +336,125 @@ async fn test_limit_is_not_pushed_into_join_inputs() -> Result<(), Box<dyn Error
         ctx.assert_solution_count(query, 1).await;
     }
 
+    Ok(())
+}
+
+async fn store_with_sample_triples() -> Result<Store, Box<dyn Error>> {
+    let store = Store::new_in_memory();
+    store
+        .update(
+            "INSERT DATA {
+                <http://example.com/s1> <http://example.com/p> <http://example.com/o1> .
+                <http://example.com/s2> <http://example.com/p> <http://example.com/o2> .
+            }",
+        )
+        .await?;
+    Ok(store)
+}
+
+#[tokio::test]
+async fn test_blank_nodes_do_not_clash_with_variables() -> Result<(), Box<dyn Error>> {
+    let ctx = StoreTestContext::from_store(store_with_sample_triples().await?);
+
+    // Same triple pattern: `?x` and `_:x` must stay distinct.
+    ctx.assert_solution_count("SELECT ?x WHERE { ?x <http://example.com/p> _:x }", 2)
+        .await;
+    // Different triple patterns in the same BGP: `_:x` must not join with `?x`.
+    ctx.assert_solution_count(
+        "SELECT ?x WHERE { ?x <http://example.com/p> <http://example.com/o1> . _:x <http://example.com/p> <http://example.com/o2> }",
+        1,
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_anonymous_blank_nodes_do_not_clash() -> Result<(), Box<dyn Error>> {
+    let ctx = StoreTestContext::from_store(store_with_sample_triples().await?);
+
+    ctx.assert_solution_count("SELECT ?b0 WHERE { ?b0 <http://example.com/p> [] }", 2)
+        .await;
+    ctx.assert_solution_count(
+        "SELECT ?s WHERE { ?s <http://example.com/p> [] . _:b-0 <http://example.com/p> <http://example.com/o1> }",
+        2,
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ask_with_blank_node_columns() -> Result<(), Box<dyn Error>> {
+    let store = store_with_sample_triples().await?;
+
+    for query in [
+        "ASK { [] <http://example.com/p> <http://example.com/o1> }",
+        "ASK { _:b-0 <http://example.com/p> <http://example.com/o1> }",
+        "ASK { ?x <http://example.com/p> _:x }",
+    ] {
+        let QueryResults::Boolean(matched) = store.query(query).await? else {
+            panic!("expected boolean result for {query}");
+        };
+        assert!(matched, "expected true for {query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_construct_with_blank_node_columns() -> Result<(), Box<dyn Error>> {
+    let store = store_with_sample_triples().await?;
+
+    for query in [
+        "CONSTRUCT { ?s <http://example.com/q> 1 } WHERE { ?s <http://example.com/p> [] }",
+        "CONSTRUCT { ?s <http://example.com/q> 1 } WHERE { ?s <http://example.com/p> _:s }",
+    ] {
+        let QueryResults::Graph(mut triples) = store.query(query).await? else {
+            panic!("expected graph result for {query}");
+        };
+        assert_eq!(triples.collect_as_graph().await?.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_insert_where_with_blank_node_columns() -> Result<(), Box<dyn Error>> {
+    let store = store_with_sample_triples().await?;
+    store
+        .update("INSERT { ?s <http://example.com/q> 1 } WHERE { ?s <http://example.com/p> _:s }")
+        .await?;
+
+    let ctx = StoreTestContext::from_store(store);
+    ctx.assert_solution_count("SELECT ?s WHERE { ?s <http://example.com/q> 1 }", 2)
+        .await;
+    Ok(())
+}
+
+/// Each execution of `INSERT DATA` creates new blank nodes (both anonymous and labeled), while
+/// preserving blank node identity within a single operation.
+#[tokio::test]
+async fn test_insert_data_creates_new_blank_nodes() -> Result<(), Box<dyn Error>> {
+    let store = Store::new_in_memory();
+    let anon_update = "INSERT DATA { <http://example.com/s> <http://example.com/p> [] }";
+    store.update(anon_update).await?;
+    store.update(anon_update).await?;
+
+    let labeled_update = "INSERT DATA {
+        <http://example.com/s> <http://example.com/q> _:a .
+        _:a <http://example.com/r> 1 .
+    }";
+    store.update(labeled_update).await?;
+    store.update(labeled_update).await?;
+
+    let ctx = StoreTestContext::from_store(store);
+
+    ctx.assert_solution_count(
+        "SELECT ?o WHERE { <http://example.com/s> <http://example.com/p> ?o }",
+        2,
+    )
+    .await;
+    ctx.assert_solution_count(
+        "SELECT ?b WHERE { <http://example.com/s> <http://example.com/q> ?b . ?b <http://example.com/r> 1 }",
+        2,
+    )
+    .await;
     Ok(())
 }
