@@ -30,60 +30,65 @@ pub struct ExecutionOptions {
     /// filters, and their exact statistics are available for planning the remaining query (e.g.,
     /// the join order). A value of `0` disables this optimization.
     pub small_scan_threshold: usize,
-    /// Whether Bloom filters are used for pruning Parquet row groups during planning.
-    pub planning_bloom_filters: PlanningBloomFilters,
     /// Whether a Parquet quad pattern scan may switch to another quad table at execution time,
     /// once the dynamic filter of a hash join restricts a column to a few values that the other
     /// quad table can look up efficiently.
     pub quad_table_switching: bool,
+    /// Defines how many optimizations the query optimizer applies to SPARQL queries.
+    ///
+    /// The optimizer rules are installed when the RDF Fusion context is created. Hence, changing
+    /// this option afterward has no effect.
+    pub optimization_level: OptimizationLevel,
 }
 
 impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             small_scan_threshold: 0,
-            planning_bloom_filters: PlanningBloomFilters::default(),
             quad_table_switching: true,
+            optimization_level: OptimizationLevel::default(),
         }
     }
 }
 
-/// Defines whether Bloom filters are used for pruning Parquet row groups during planning. Pruning
-/// during planning improves the cardinality estimates but requires reading the Bloom filters.
-/// Regardless of this option, Bloom filters are used during execution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PlanningBloomFilters {
-    /// Uses Bloom filters during planning if the scan caches the data it reads. Hence, the Bloom
-    /// filters are only read once.
+/// Defines how many optimizations the query optimizer should apply.
+///
+/// The level can be set with the `rdf_fusion.execution.optimization_level` config key or the
+/// `RDF_FUSION_EXECUTION_OPTIMIZATION_LEVEL` environment variable (`none`, `default`, or `full`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptimizationLevel {
+    /// No optimizations, except rewrites that are necessary for a working query.
+    None,
+    /// Runs the subset of DataFusion's optimizations that is useful for SPARQL queries. Rules that
+    /// never apply to the plans created for SPARQL queries or that do not pay off are skipped,
+    /// as each rule adds to the planning time.
     #[default]
-    Auto,
-    /// Always uses Bloom filters during planning.
-    Always,
-    /// Never uses Bloom filters during planning.
-    Never,
+    Default,
+    /// Runs all of DataFusion's optimizations.
+    Full,
 }
 
-impl Display for PlanningBloomFilters {
+impl Display for OptimizationLevel {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let value = match self {
-            PlanningBloomFilters::Auto => "auto",
-            PlanningBloomFilters::Always => "always",
-            PlanningBloomFilters::Never => "never",
+            OptimizationLevel::None => "none",
+            OptimizationLevel::Default => "default",
+            OptimizationLevel::Full => "full",
         };
         f.write_str(value)
     }
 }
 
-impl FromStr for PlanningBloomFilters {
+impl FromStr for OptimizationLevel {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
-            "auto" => Ok(PlanningBloomFilters::Auto),
-            "always" => Ok(PlanningBloomFilters::Always),
-            "never" => Ok(PlanningBloomFilters::Never),
+            "none" => Ok(OptimizationLevel::None),
+            "default" => Ok(OptimizationLevel::Default),
+            "full" => Ok(OptimizationLevel::Full),
             _ => Err(format!(
-                "Expected one of \"auto\", \"always\", or \"never\" but got \"{value}\""
+                "Expected one of \"none\", \"default\", or \"full\" but got \"{value}\""
             )),
         }
     }
@@ -215,17 +220,17 @@ impl ExtensionOptions for RdfFusionOptions {
                 self.execution.small_scan_threshold =
                     SessionContext::parse_capacity_limit(key, value)?;
             }
-            "execution.planning_bloom_filters" => {
-                self.execution.planning_bloom_filters = value.parse().map_err(|e| {
-                    DataFusionError::Configuration(format!(
-                        "Invalid value for execution.planning_bloom_filters: {e}"
-                    ))
-                })?;
-            }
             "execution.quad_table_switching" => {
                 self.execution.quad_table_switching = value.parse().map_err(|e| {
                     DataFusionError::Configuration(format!(
                         "Invalid value for execution.quad_table_switching: {e}"
+                    ))
+                })?;
+            }
+            "execution.optimization_level" => {
+                self.execution.optimization_level = value.parse().map_err(|e| {
+                    DataFusionError::Configuration(format!(
+                        "Invalid value for execution.optimization_level: {e}"
                     ))
                 })?;
             }
@@ -361,14 +366,14 @@ impl ExtensionOptions for RdfFusionOptions {
                 description: "The size in bytes below which a quad pattern scan is eagerly buffered during planning to allow parallel execution (e.g. \"1K\", \"1M\", \"1G\"; 0 disables).",
             },
             ConfigEntry {
-                key: format!("{}.execution.planning_bloom_filters", Self::PREFIX),
-                value: Some(self.execution.planning_bloom_filters.to_string()),
-                description: "Whether Bloom filters are used for pruning Parquet row groups during planning (\"auto\", \"always\", or \"never\"). \"auto\" only uses them if the scan caches the data it reads.",
-            },
-            ConfigEntry {
                 key: format!("{}.execution.quad_table_switching", Self::PREFIX),
                 value: Some(self.execution.quad_table_switching.to_string()),
                 description: "Whether a Parquet quad pattern scan may switch to another quad table at execution time, once the dynamic filter of a hash join restricts a column to a few values.",
+            },
+            ConfigEntry {
+                key: format!("{}.execution.optimization_level", Self::PREFIX),
+                value: Some(self.execution.optimization_level.to_string()),
+                description: "How many optimizations the query optimizer applies to SPARQL queries (\"none\", \"default\", or \"full\"). Only read when the RDF Fusion context is created.",
             },
             ConfigEntry {
                 key: format!("{}.local.work_dir", Self::PREFIX),
@@ -594,6 +599,18 @@ mod tests {
     }
 
     #[test]
+    fn test_config_from_env_optimization_level() {
+        unsafe {
+            std::env::set_var("RDF_FUSION_EXECUTION_OPTIMIZATION_LEVEL", "full");
+        }
+        let config = RdfFusionOptions::from_env().unwrap();
+        unsafe {
+            std::env::remove_var("RDF_FUSION_EXECUTION_OPTIMIZATION_LEVEL");
+        }
+        assert_eq!(config.execution.optimization_level, OptimizationLevel::Full);
+    }
+
+    #[test]
     fn test_env_mappings() {
         let mappings = RdfFusionOptions::env_mappings();
         assert_eq!(mappings.len(), 19);
@@ -650,27 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_planning_bloom_filters() {
-        let mut config = RdfFusionOptions::default();
-        assert_eq!(
-            config.execution.planning_bloom_filters,
-            PlanningBloomFilters::Auto
-        );
-        config
-            .set("rdf_fusion.execution.planning_bloom_filters", "Always")
-            .unwrap();
-        assert_eq!(
-            config.execution.planning_bloom_filters,
-            PlanningBloomFilters::Always
-        );
-        assert!(
-            config
-                .set("execution.planning_bloom_filters", "sometimes")
-                .is_err()
-        );
-    }
-
-    #[test]
     fn test_set_with_prefix() {
         let mut config = RdfFusionOptions::default();
         config
@@ -699,5 +695,23 @@ mod tests {
         let config = RdfFusionOptions::default();
         let entries = config.entries();
         assert_eq!(entries.len(), 19);
+    }
+
+    #[test]
+    fn test_set_optimization_level() {
+        let mut config = RdfFusionOptions::default();
+        assert_eq!(
+            config.execution.optimization_level,
+            OptimizationLevel::Default
+        );
+        config
+            .set("rdf_fusion.execution.optimization_level", "None")
+            .unwrap();
+        assert_eq!(config.execution.optimization_level, OptimizationLevel::None);
+        assert!(
+            config
+                .set("rdf_fusion.execution.optimization_level", "some")
+                .is_err()
+        );
     }
 }

@@ -1,4 +1,5 @@
 use crate::encoding::object_id::{DecodeObjectIdsNode, EncodeAsObjectIdNode};
+use crate::expr::expr_data_type;
 use crate::extend::ExtendNode;
 use crate::join::{SparqlJoinNode, SparqlJoinType, compute_sparql_join_columns};
 use crate::logical_plan_builder_context::RdfFusionLogicalPlanBuilderContext;
@@ -6,13 +7,14 @@ use crate::minus::MinusNode;
 use crate::patterns::PatternNode;
 use crate::{RdfFusionExprBuilder, RdfFusionExprBuilderContext};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::ExprSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, plan_datafusion_err, plan_err};
+use datafusion::common::{ExprSchema, ScalarValue};
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr,
+    Expr, Extension, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr,
     UserDefinedLogicalNode, col,
 };
+use datafusion::logical_expr::{Projection, Union, lit};
 use itertools::Itertools;
 use rdf_fusion_common::quads::{COL_GRAPH, COL_OBJECT, COL_PREDICATE, COL_SUBJECT};
 use rdf_fusion_common::{DFResult, TermPattern};
@@ -20,8 +22,9 @@ use rdf_fusion_common::{RdfSortOrder, Variable};
 use rdf_fusion_encoding::object_id::ObjectIdEncoding;
 use rdf_fusion_encoding::plain_term::PLAIN_TERM_ENCODING;
 use rdf_fusion_encoding::{EncodingName, TermEncoding};
+use rdf_fusion_extensions::functions::BuiltinName;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A convenient builder for programmatically creating SPARQL queries.
 ///
@@ -80,8 +83,8 @@ pub struct RdfFusionLogicalPlanBuilder {
     /// We do not use [LogicalPlan] directly as we want to leverage the convenience (and validation)
     /// that the [LogicalPlanBuilder] provides.
     plan_builder: LogicalPlanBuilder,
-    /// Contains the decoded schema of the current logical plan.
-    decoded_schema: DFSchemaRef,
+    /// Contains the decoded schema of the current logical plan, computed lazily on first access.
+    decoded_schema: OnceLock<DFSchemaRef>,
     /// The context for the builder.
     context: RdfFusionLogicalPlanBuilderContext,
 }
@@ -93,13 +96,9 @@ impl RdfFusionLogicalPlanBuilder {
         context: RdfFusionLogicalPlanBuilderContext,
         plan_builder: LogicalPlanBuilder,
     ) -> Self {
-        let decoded_schema = create_decoded_schema(
-            plan_builder.schema(),
-            context.encodings().object_id().map(|v| v.as_ref()),
-        );
         Self {
             plan_builder,
-            decoded_schema,
+            decoded_schema: OnceLock::new(),
             context,
         }
     }
@@ -135,8 +134,8 @@ impl RdfFusionLogicalPlanBuilder {
     /// - [SPARQL 1.1 - Effective Boolean Value (EBV)](https://www.w3.org/TR/sparql11-query/#ebv)
     pub fn filter(self, expression: Expr) -> DFResult<RdfFusionLogicalPlanBuilder> {
         let decoded = self.decode_for_exprs(std::slice::from_ref(&expression))?;
-        let (_, field) = expression.to_field(decoded.schema())?;
-        let expression = match field.data_type() {
+        let data_type = expr_data_type(&expression, decoded.schema())?;
+        let expression = match data_type {
             DataType::Boolean => expression,
             _ => decoded
                 .expr_builder(expression)?
@@ -239,9 +238,10 @@ impl RdfFusionLogicalPlanBuilder {
         let context = self.context.clone();
 
         let (lhs, rhs) = self.align_encodings_of_common_columns(rhs)?;
+        let union = lhs.plan_builder.union_by_name(rhs)?.build()?;
         Ok(Self::new_with_builder(
             context,
-            lhs.plan_builder.union_by_name(rhs)?,
+            LogicalPlanBuilder::new(type_union_nulls(union)?),
         ))
     }
 
@@ -282,7 +282,7 @@ impl RdfFusionLogicalPlanBuilder {
     /// Creates an [Expr] that ensures that the grouped values uses an [EncodingName::PlainTerm]
     /// encoding.
     fn create_group_expr(&self, v: &Variable) -> DFResult<Expr> {
-        Ok(self
+        let expr = self
             .expr_builder_root()
             .variable(v.as_ref())?
             .with_any_encoding(&[
@@ -290,8 +290,13 @@ impl RdfFusionLogicalPlanBuilder {
                 EncodingName::String,
                 EncodingName::ObjectId,
             ])?
-            .build()?
-            .alias(v.as_str()))
+            .build()?;
+        if matches!(&expr, Expr::Column(c) if c.relation.is_none() && c.name == v.as_str())
+        {
+            Ok(expr)
+        } else {
+            Ok(expr.alias(v.as_str()))
+        }
     }
 
     /// Removes duplicate solutions from the current plan.
@@ -372,6 +377,25 @@ impl RdfFusionLogicalPlanBuilder {
                 self.context.clone(),
                 create_extension_plan(node),
             ));
+        }
+
+        let target_data_type = match encoding_name {
+            EncodingName::PlainTerm => self.context.encodings().plain_term().data_type(),
+            EncodingName::TypedFamily => {
+                self.context.encodings().typed_family().data_type()
+            }
+            EncodingName::String => {
+                self.context.encodings().string_encoding().data_type()
+            }
+            EncodingName::ObjectId => unreachable!("Handled above"),
+        };
+        if self
+            .schema()
+            .fields()
+            .iter()
+            .all(|f| f.data_type() == target_data_type)
+        {
+            return Ok(self);
         }
 
         let columns = self.schema().columns();
@@ -456,7 +480,12 @@ impl RdfFusionLogicalPlanBuilder {
 
     /// Returns the schema of the current plan.
     pub fn decoded_schema(&self) -> &DFSchemaRef {
-        &self.decoded_schema
+        self.decoded_schema.get_or_init(|| {
+            create_decoded_schema(
+                self.plan_builder.schema(),
+                self.context.encodings().object_id().map(|v| v.as_ref()),
+            )
+        })
     }
 
     /// Returns the builder context.
@@ -584,6 +613,14 @@ impl RdfFusionLogicalPlanBuilder {
         let Some(encoding) = self.context.encodings().object_id() else {
             return Ok(self);
         };
+        if !self
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| f.data_type() == encoding.data_type())
+        {
+            return Ok(self);
+        }
 
         // Collect referenced columns from the given expressions.
         let mut referenced_columns = BTreeSet::new();
@@ -685,6 +722,50 @@ fn create_distinct_on_expressions(
     Ok((on_expr, sort_expr))
 }
 
+/// Replaces the untyped `NULL` literals that DataFusion's `union_by_name` uses for the columns
+/// that are missing in an input of the `union` with `NULL` literals of the column's type.
+///
+/// Otherwise, DataFusion's analyzer must insert a cast for these literals, which is the only
+/// reason for running the analyzer on most SPARQL queries.
+fn type_union_nulls(union: LogicalPlan) -> DFResult<LogicalPlan> {
+    let LogicalPlan::Union(Union { inputs, schema }) = union else {
+        return Ok(union);
+    };
+    let inputs = inputs
+        .into_iter()
+        .map(|input| {
+            let LogicalPlan::Projection(projection) = input.as_ref() else {
+                return Ok(input);
+            };
+            let exprs = projection
+                .expr
+                .iter()
+                .zip(projection.schema.fields())
+                .map(|(expr, field)| match expr {
+                    Expr::Alias(alias)
+                        if matches!(
+                            alias.expr.as_ref(),
+                            Expr::Literal(ScalarValue::Null, None)
+                        ) =>
+                    {
+                        let null = ScalarValue::try_from(field.data_type())?;
+                        Ok(lit(null).alias(alias.name.clone()))
+                    }
+                    _ => Ok(expr.clone()),
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            Ok(Arc::new(LogicalPlan::Projection(
+                Projection::try_new_with_schema(
+                    exprs,
+                    Arc::clone(&projection.input),
+                    Arc::clone(&projection.schema),
+                )?,
+            )))
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    Ok(LogicalPlan::Union(Union { inputs, schema }))
+}
+
 /// Creates a `LogicalPlanBuilder` from a user-defined logical node.
 fn create_extension_plan(
     node: impl UserDefinedLogicalNode + 'static,
@@ -728,11 +809,16 @@ fn create_decoded_schema(
     }
 }
 
-/// Collects the columns referenced in `expr`.
+/// Collects the columns referenced in `expr` that require decoding from object IDs.
 ///
 /// Columns that are only referenced within an `EXISTS` subquery are only collected if the subquery
 /// expects them to be decoded (i.e., the outer reference is not of the `object_id_type`). This
 /// allows evaluating `EXISTS` subqueries directly on object ids.
+///
+/// Similarly, direct column arguments of `COUNT` (e.g., `COUNT(?x)` and `COUNT(DISTINCT ?x)`) are
+/// not collected because `COUNT` only depends on nullness and term equality, both of which are
+/// preserved by object IDs. Complex expressions inside `COUNT` (e.g., `COUNT(STR(?x))`) still
+/// collect their referenced columns.
 fn collect_referenced_columns(
     expr: &Expr,
     object_id_type: &DataType,
@@ -745,6 +831,37 @@ fn collect_referenced_columns(
             }
             Expr::OuterReferenceColumn(_, c) => {
                 columns.insert(c.clone());
+            }
+            Expr::AggregateFunction(agg)
+                if matches!(
+                    BuiltinName::try_from(agg.func.name()),
+                    Ok(BuiltinName::Count)
+                ) =>
+            {
+                for arg in &agg.params.args {
+                    match arg {
+                        Expr::Column(_) => {}
+                        Expr::ScalarFunction(sf) if sf.func.name() == "struct" => {
+                            for field_arg in &sf.args {
+                                if !matches!(field_arg, Expr::Column(_)) {
+                                    collect_referenced_columns(
+                                        field_arg,
+                                        object_id_type,
+                                        columns,
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => collect_referenced_columns(arg, object_id_type, columns)?,
+                    }
+                }
+                if let Some(filter) = &agg.params.filter {
+                    collect_referenced_columns(filter, object_id_type, columns)?;
+                }
+                for sort_expr in &agg.params.order_by {
+                    collect_referenced_columns(&sort_expr.expr, object_id_type, columns)?;
+                }
+                return Ok(TreeNodeRecursion::Jump);
             }
             Expr::Exists(exists) => {
                 for outer_ref in &exists.subquery.outer_ref_columns {

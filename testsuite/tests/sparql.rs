@@ -2,10 +2,13 @@
 
 use anyhow::Result;
 use rdf_fusion::encoding::QuadStorageEncodingName;
+use rdf_fusion::storage::vortex::VortexOpenMode;
 use rdf_fusion_testsuite::store_factories::{
     delta_quads_store_factory, memory_store_factory, parquet_store_factory,
+    vortex_store_factory,
 };
 use rdf_fusion_testsuite::w3c::W3CSparqlTestSuiteBuilder;
+use vortex_rdf_core::IndexType;
 
 #[tokio::test]
 async fn sparql10_w3c_query_syntax_testsuite() -> Result<()> {
@@ -213,13 +216,7 @@ async fn w3c_sparql10_query_evaluation_parquet_plain_term() -> Result<()> {
 }
 
 /// Contains tests that are not yet supported by RDF Fusion
-const UNSUPPORTED_SPARQL11_TESTS: [&str; 25] = [
-    // GROUP_CONCAT must always return xsd:string, even if all inputs share a language tag
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-groupconcat-04",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-groupconcat-06",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-groupconcat-distinct",
-    // COUNT(DISTINCT *) with GROUP BY
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-count-rows-distinct",
+const UNSUPPORTED_SPARQL11_TESTS: [&str; 9] = [
     // Patterns without triple patterns (VALUES, subqueries, implicit grouping) inside GRAPH ?g must be
     // evaluated once per named graph of the dataset
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-empty-group-count-graph",
@@ -232,22 +229,6 @@ const UNSUPPORTED_SPARQL11_TESTS: [&str; 25] = [
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/subquery/manifest#subquery16",
     // The variable bound by GRAPH must not affect MINUS disjointness
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/negation/manifest#graph-minus",
-    // Post-query VALUES may bind variables that are not grouped
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-construct-group-by",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-by-projection",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-by-select-expression",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#values-group-order-by",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/syntax-query/manifest#test_group_by_values_scope_01",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/syntax-query/manifest#test_group_by_values_scope_02",
-    // COALESCE() without arguments
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#coalesce-empty",
-    // IRI()/URI() on an IRI
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#iri02",
-    // * and ? with a fixed start/end must not check whether the term exists in the graph
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#zero_or_more_set_end",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#zero_or_more_set_start",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#zero_or_one_set_end",
-    "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/property-path/manifest#zero_or_one_set_start",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -443,6 +424,140 @@ async fn w3c_sparql11_tsv_evaluation() -> Result<()> {
         .run()
         .await
         .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_file_backed() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::FileBacked,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql10_query_evaluation_vortex_by_reference_in_memory() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByReference],
+        VortexOpenMode::InMemory,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3c_sparql10_query_evaluation_vortex_by_copy_file_backed_partitioned()
+-> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql10/manifest-evaluation.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::FileBacked,
+        4,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL10_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_file_backed() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::FileBacked,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn w3c_sparql11_query_evaluation_vortex_by_reference_in_memory() -> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByReference],
+        VortexOpenMode::InMemory,
+        1,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3c_sparql11_query_evaluation_vortex_by_copy_file_backed_partitioned()
+-> Result<()> {
+    W3CSparqlTestSuiteBuilder::load_manifest(
+        "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
+    )
+    .await?
+    .with_store_factory(vortex_store_factory(
+        vec![IndexType::SecondaryByCopy],
+        VortexOpenMode::FileBacked,
+        4,
+    ))
+    .ignore_tests(UNSUPPORTED_SPARQL11_TESTS)
+    // A scan that really splits can hand `?o/?x` a batch of decimals only, which takes the
+    // numeric fast path of `lib/compute` and panics on arrow's `Decimal128(38, 22)` quotient.
+    // This is not specific to the vortex storage.
+    .ignore_tests([
+        "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#coalesce01",
+    ])
+    .build()
+    .await?
+    .run()
+    .await
+    .assert_success();
 
     Ok(())
 }

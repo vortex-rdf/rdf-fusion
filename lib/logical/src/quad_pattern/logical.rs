@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// storage layer. This is because the planner should consider storage-specific problems like
 /// sharing a snapshot across multiple scans of the quads table in a single query. The built-in
 /// storage layers of RDF Fusion provide examples.
-#[derive(PartialEq, Eq, Hash, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct QuadPatternNode {
     /// The encoding of the storage layer.
     storage_encoding: QuadStorageEncoding,
@@ -40,6 +40,16 @@ pub struct QuadPatternNode {
     schema: DFSchemaRef,
     /// The projection to apply.
     pub projection: Option<Vec<usize>>,
+}
+
+// The schema is derived from the other fields. Hence, we do not hash it as hashing the (nested)
+// schema is expensive and DataFusion hashes the plan in every optimizer pass.
+impl std::hash::Hash for QuadPatternNode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.storage_encoding.hash(state);
+        self.pattern.hash(state);
+        self.projection.hash(state);
+    }
 }
 
 impl QuadPatternNode {
@@ -118,6 +128,8 @@ impl QuadPatternNode {
     }
 
     /// Returns a new [QuadPatternNode] with the given projection.
+    ///
+    /// Indices refer to the current schema of `self` and are composed with any existing projection.
     pub fn with_projection(&self, projection: Vec<usize>) -> DFResult<Self> {
         let mut fields = Vec::new();
         let arrow_schema = self.schema.as_arrow();
@@ -126,12 +138,16 @@ impl QuadPatternNode {
         }
         let fields = Fields::from(fields);
         let projected_schema = DFSchema::from_unqualified_fields(fields, HashMap::new())?;
+        let composed_projection = match &self.projection {
+            Some(existing) => projection.iter().map(|&i| existing[i]).collect(),
+            None => projection,
+        };
 
         Ok(Self {
             storage_encoding: self.storage_encoding.clone(),
             pattern: self.pattern.clone(),
             schema: Arc::new(projected_schema),
-            projection: Some(projection),
+            projection: Some(composed_projection),
         })
     }
 
@@ -407,6 +423,28 @@ mod tests {
         );
         let bound = bind(&node, [("o", BlankNode::new_unchecked("b1").into())]);
         assert_eq!(bound, None);
+    }
+
+    #[test]
+    fn test_with_projection_composes_indices() {
+        let projected = spo().with_projection(vec![2, 0]).unwrap(); // [o, s]
+        assert_eq!(projected.projection, Some(vec![2, 0]));
+
+        let narrowed = projected.with_projection(vec![1]).unwrap(); // [s] -> index 0 of spo
+        assert_eq!(narrowed.projection, Some(vec![0]));
+        assert_eq!(
+            narrowed
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["s"]
+        );
+
+        let empty = narrowed.with_projection(vec![]).unwrap();
+        assert_eq!(empty.projection, Some(vec![]));
+        assert!(empty.schema().fields().is_empty());
     }
 
     fn to_strings(values: &[&str]) -> Vec<String> {

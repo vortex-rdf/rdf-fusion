@@ -54,6 +54,11 @@ impl RdfFusionContextBuilder {
         apply_rdf_fusion_parquet_defaults(&mut session_config);
         let options = session_config.options_mut();
         options.execution.parquet.pushdown_filters = true;
+        // The BGP planner orders the joins itself (see `session_config_from_env_for_rdf_fusion`).
+        options.optimizer.join_reordering = false;
+        // DataFusion compares the IN-list array's allocated capacity against this limit; the 128 KB
+        // default is too small for multi-column struct IN lists, so raise it to 1 MiB.
+        options.optimizer.hash_join_inlist_pushdown_max_size = 1024 * 1024;
         self.with_session_config(Some(session_config))
     }
 
@@ -129,8 +134,19 @@ impl RdfFusionContextBuilder {
 pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     let mut session_config = SessionConfig::from_env()?;
 
+    // The BGP planner orders the joins (and chooses their build sides) itself. Swapping the
+    // inputs of the joins based on DataFusion's statistics is disabled by default.
     if std::env::var("DATAFUSION_OPTIMIZER_JOIN_REORDERING").is_err() {
         session_config.options_mut().optimizer.join_reordering = false;
+    }
+    // DataFusion compares the IN-list array's allocated capacity against this limit; the 128 KB
+    // default is too small for multi-column struct IN lists, so raise it to 1 MiB unless
+    // overridden by the environment.
+    if std::env::var("DATAFUSION_OPTIMIZER_HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE").is_err() {
+        session_config
+            .options_mut()
+            .optimizer
+            .hash_join_inlist_pushdown_max_size = 1024 * 1024;
     }
     apply_rdf_fusion_parquet_defaults(&mut session_config);
 

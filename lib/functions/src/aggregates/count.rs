@@ -24,12 +24,21 @@ pub fn sparql_count(encoding: TypedFamilyEncodingRef) -> AggregateUDF {
     AggregateUDF::new_from_impl(SparqlCount::new(encoding))
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq)]
 struct SparqlCount {
     inner: Arc<AggregateUDF>,
     encoding: TypedFamilyEncodingRef,
     signature: Signature,
     name: String,
+}
+
+// The signature is derived from the other fields and expensive to hash.
+impl std::hash::Hash for SparqlCount {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.hash(state);
+        self.encoding.hash(state);
+        self.name.hash(state);
+    }
 }
 
 impl SparqlCount {
@@ -89,7 +98,17 @@ impl AggregateUDFImpl for SparqlCount {
     }
 
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {
-        self.inner.inner().value_from_stats(statistics_args)
+        let ScalarValue::Int64(Some(count_val)) =
+            self.inner.inner().value_from_stats(statistics_args)?
+        else {
+            return None;
+        };
+
+        let count = NumericFamilyArray::new_integer_scalar(count_val);
+        self.encoding
+            .create_scalar_from_family::<NumericFamily>(count.to_scalar_value())
+            .ok()
+            .map(EncodingScalar::into_scalar_value)
     }
 
     fn default_value(&self, _data_type: &DataType) -> DFResult<ScalarValue> {
