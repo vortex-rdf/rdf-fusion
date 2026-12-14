@@ -530,7 +530,7 @@ impl ParquetFileMap {
         regions.push((footer_start..file_len, RegionKind::Footer));
 
         let schema_descr = meta.file_metadata().schema_descr();
-        let offset_index = meta.offset_index();
+        let page_index = meta.page_index();
         let mut row_group_rows = Vec::with_capacity(meta.num_row_groups());
 
         for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
@@ -552,11 +552,10 @@ impl ParquetFileMap {
                     }
                 }
 
-                if let Some(pages) = offset_index
-                    .and_then(|oi| oi.get(rg_idx))
-                    .and_then(|oi| oi.get(col_idx))
+                if let Some(page_locations) =
+                    page_index.and_then(|pi| pi.page_locations(rg_idx, col_idx))
                 {
-                    for (page_idx, loc) in pages.page_locations().iter().enumerate() {
+                    for (page_idx, loc) in page_locations.iter().enumerate() {
                         let start = loc.offset as u64;
                         let end = start + loc.compressed_page_size as u64;
                         regions.push((

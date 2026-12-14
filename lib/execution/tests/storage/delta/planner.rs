@@ -323,7 +323,7 @@ impl PlannerTestContext {
             .runtime_env()
             .register_object_store(
                 &Url::parse("memory://").unwrap(),
-                log_store.root_object_store(None),
+                log_store.root_object_store(),
             );
 
         let node = QuadPatternNode::new(

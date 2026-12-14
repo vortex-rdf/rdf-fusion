@@ -88,7 +88,7 @@ impl DeltaQuadsStorage {
             QuadStorageEncodingName::ObjectId => {
                 let mapping_url = base_url.join("dictionary/").unwrap();
                 let mapping_log_store = logstore_with(
-                    base_log_store.root_object_store(None),
+                    base_log_store.root_object_store(),
                     &mapping_url,
                     storage_config.clone(),
                 )
@@ -114,7 +114,7 @@ impl DeltaQuadsStorage {
 
         let log_url = base_url.join("log/").unwrap();
         let log_log_store = logstore_with(
-            base_log_store.root_object_store(None),
+            base_log_store.root_object_store(),
             &log_url,
             storage_config.clone(),
         )
@@ -132,7 +132,7 @@ impl DeltaQuadsStorage {
                 .join(&format!("quad-tables/{quad_table}/"))
                 .unwrap();
             let quad_table_log_store = logstore_with(
-                base_log_store.root_object_store(None),
+                base_log_store.root_object_store(),
                 &quad_table_url,
                 storage_config.clone(),
             )
@@ -194,7 +194,7 @@ impl DeltaQuadsStorage {
 
         let log_url = base_url.join("log/").unwrap();
         let log_log_store = logstore_with(
-            base_log_store.root_object_store(None),
+            base_log_store.root_object_store(),
             &log_url,
             log_storage_config.clone(),
         )
@@ -217,7 +217,7 @@ impl DeltaQuadsStorage {
             } else if data_type == &DataType::Int64 {
                 let mapping_url = base_url.join("dictionary/").unwrap();
                 let mapping_log_store = logstore_with(
-                    base_log_store.root_object_store(None),
+                    base_log_store.root_object_store(),
                     &mapping_url,
                     log_storage_config.clone(),
                 )
@@ -241,7 +241,7 @@ impl DeltaQuadsStorage {
             };
 
         let mut quad_tables = Vec::new();
-        let object_store = base_log_store.root_object_store(None);
+        let object_store = base_log_store.root_object_store();
         for quad_table in QuadTableName::list_all() {
             let quad_table_url = base_url
                 .join(&format!("quad-tables/{quad_table}/"))
@@ -255,7 +255,7 @@ impl DeltaQuadsStorage {
             }
 
             let quad_table_log_store = logstore_with(
-                base_log_store.root_object_store(None),
+                base_log_store.root_object_store(),
                 &quad_table_url,
                 log_storage_config.clone(),
             )

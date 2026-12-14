@@ -32,8 +32,7 @@ use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::projection::ProjectionExpr;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -530,16 +529,8 @@ impl DeltaQuadsStorageLog {
             let last_change_per_quad =
                 ComputeLogChangesetExec::try_new(cdf_scan).expect("Valid CDF");
 
-            let rules =
-                vec![Arc::new(SanityCheckPlan::new()) as Arc<dyn PhysicalOptimizerRule>];
-
-            let mut current_plan =
-                Arc::new(last_change_per_quad) as Arc<dyn ExecutionPlan>;
-            for rule in rules {
-                current_plan = rule
-                    .optimize(current_plan, state.options().as_ref())
-                    .unwrap();
-            }
+            let current_plan = Arc::new(last_change_per_quad) as Arc<dyn ExecutionPlan>;
+            check_plan_tree_sanity(&current_plan, &state.options().optimizer).unwrap();
             Ok(current_plan)
         }
     }

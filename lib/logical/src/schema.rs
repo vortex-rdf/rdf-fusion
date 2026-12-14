@@ -135,7 +135,7 @@ pub fn merge_input_schemas(inputs: &[&LogicalPlan]) -> DFSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::arrow::datatypes::{DataType, Field, Metadata};
     use datafusion::common::TableReference;
 
     fn schema(fields: &[(Option<&str>, &str, DataType)]) -> DFSchema {
@@ -149,7 +149,7 @@ mod tests {
                     )
                 })
                 .collect(),
-            Default::default(),
+            Metadata::default(),
         )
         .unwrap()
     }

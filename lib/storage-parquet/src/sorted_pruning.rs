@@ -54,6 +54,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, expr::InList};
 use datafusion::parquet::arrow::arrow_reader::RowSelection;
 use datafusion::parquet::arrow::parquet_column;
 use datafusion::parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use datafusion::parquet::file::metadata::page_index::PageIndexProvider;
 use datafusion::parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use datafusion::parquet::file::page_index::column_index::ColumnIndexMetaData;
 use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
@@ -1184,25 +1185,18 @@ impl<'a> FilePruning<'a> {
         access_plan: &mut ParquetAccessPlan,
         fully_matched: &[usize],
     ) {
-        let (Some(column_index), Some(offset_index)) =
-            (meta.column_index(), meta.offset_index())
-        else {
+        let Some(page_index) = meta.page_index() else {
             return;
         };
         for rg in access_plan.row_group_indexes() {
             if fully_matched.binary_search(&rg).is_ok() {
                 continue;
             }
-            let (Some(column_index), Some(offset_index)) =
-                (column_index.get(rg), offset_index.get(rg))
-            else {
-                continue;
-            };
             let row_group = meta.row_group(rg);
             let num_rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
             let pages = PageLookup {
-                column_index,
-                offset_index,
+                page_index: page_index.as_ref(),
+                row_group: rg,
             };
 
             // The rows of the sort order prefix.
@@ -1265,12 +1259,11 @@ impl<'a> FilePruning<'a> {
             }) {
                 continue;
             }
-            let column_index = meta.column_index()?.get(rg)?;
-            let offset_index = meta.offset_index()?.get(rg)?;
+            let page_index = meta.page_index()?;
             let num_rows = usize::try_from(row_group.num_rows()).ok()?;
             let pages = PageLookup {
-                column_index,
-                offset_index,
+                page_index: page_index.as_ref(),
+                row_group: rg,
             };
             let intervals = self.key_intervals(row_group, &pages, num_rows);
             if !intervals.complete || intervals.active.is_empty() {
@@ -1279,9 +1272,8 @@ impl<'a> FilePruning<'a> {
 
             // The windows are the pages of the leading active key column that contain the first
             // and the last row of an interval.
-            let locations = offset_index
-                .get(intervals.active[0].parquet_idx)?
-                .page_locations();
+            let locations =
+                page_index.page_locations(rg, intervals.active[0].parquet_idx)?;
             let page_start = |page: usize| {
                 locations.get(page).map_or(num_rows, |location| {
                     usize::try_from(location.first_row_index).unwrap_or(num_rows)
@@ -1496,23 +1488,20 @@ fn value_at(array: &ArrayRef, kind: ValueKind, row: usize) -> Option<Option<Valu
 
 /// The page index of a row group.
 struct PageLookup<'a> {
-    column_index: &'a [ColumnIndexMetaData],
-    offset_index:
-        &'a [datafusion::parquet::file::page_index::offset_index::OffsetIndexMetaData],
+    page_index: &'a dyn PageIndexProvider,
+    row_group: usize,
 }
 
 impl<'a> PageLookup<'a> {
     /// Returns true if the column has both a column index and a non-empty offset index.
     fn has_page_index(&self, parquet_idx: usize) -> bool {
-        let Some(index) = self.column_index.get(parquet_idx) else {
-            return false;
-        };
-        if matches!(index, ColumnIndexMetaData::NONE) {
-            return false;
-        }
-        self.offset_index
-            .get(parquet_idx)
-            .is_some_and(|o| !o.page_locations().is_empty())
+        self.page_index
+            .column_index(self.row_group, parquet_idx)
+            .is_some()
+            && self
+                .page_index
+                .page_locations(self.row_group, parquet_idx)
+                .is_some_and(|l| !l.is_empty())
     }
 
     /// Binary searches the pages of a single sorted column `c` and returns the rows of the pages
@@ -1522,13 +1511,13 @@ impl<'a> PageLookup<'a> {
         c: &ResolvedConstraint<'_>,
         num_rows: usize,
     ) -> Vec<Range<usize>> {
-        let (Some(index), Some(offsets)) = (
-            self.column_index.get(c.parquet_idx),
-            self.offset_index.get(c.parquet_idx),
+        let (Some(index), Some(locations)) = (
+            self.page_index.column_index(self.row_group, c.parquet_idx),
+            self.page_index
+                .page_locations(self.row_group, c.parquet_idx),
         ) else {
             return vec![0..num_rows; c.target.num_intervals()];
         };
-        let locations = offsets.page_locations();
         let num_pages = locations.len();
         if num_pages == 0 {
             return vec![0..num_rows; c.target.num_intervals()];
@@ -1550,13 +1539,13 @@ impl<'a> PageLookup<'a> {
 
     /// The bounds of the page of the constrained column that contains `row`.
     fn bounds(&self, c: &ResolvedConstraint<'_>, row: usize) -> ColumnBounds<'a> {
-        let (Some(index), Some(offsets)) = (
-            self.column_index.get(c.parquet_idx),
-            self.offset_index.get(c.parquet_idx),
+        let (Some(index), Some(locations)) = (
+            self.page_index.column_index(self.row_group, c.parquet_idx),
+            self.page_index
+                .page_locations(self.row_group, c.parquet_idx),
         ) else {
             return ColumnBounds::UNKNOWN;
         };
-        let locations = offsets.page_locations();
         let page = locations
             .partition_point(|l| usize::try_from(l.first_row_index).unwrap_or(0) <= row)
             .saturating_sub(1);
@@ -1574,11 +1563,12 @@ impl<'a> PageLookup<'a> {
         ranges: &[Range<usize>],
         num_rows: usize,
     ) -> Option<Vec<Range<usize>>> {
-        let index = self.column_index.get(c.parquet_idx)?;
-        if matches!(index, ColumnIndexMetaData::NONE) {
-            return None;
-        }
-        let locations = self.offset_index.get(c.parquet_idx)?.page_locations();
+        let index = self
+            .page_index
+            .column_index(self.row_group, c.parquet_idx)?;
+        let locations = self
+            .page_index
+            .page_locations(self.row_group, c.parquet_idx)?;
         let page_start =
             |page: usize| usize::try_from(locations[page].first_row_index).unwrap_or(0);
         let page_end = |page: usize| {

@@ -1,27 +1,14 @@
 //! Conversions from vortex-rdf code buffers to rdf-fusion's Int64 object ids.
 
 use datafusion::arrow::array::Int64Array;
-use datafusion::arrow::buffer::{
-    BooleanBuffer, Buffer as ArrowBuffer, NullBuffer, ScalarBuffer,
-};
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::TermCode;
 
 /// Reinterprets the `u64` codes as `Int64` ids without copying the values.
-///
-/// The bytes pass through `bytes::Bytes`, which owns them on both sides: Vortex builds against
-/// a newer arrow major than DataFusion here, so its own arrow conversion yields a buffer of the
-/// wrong arrow.
 pub(crate) fn codes_to_ids(codes: Buffer<TermCode>) -> Int64Array {
-    // An empty vortex buffer has a dangling, under-aligned pointer that arrow rejects, so it
-    // gets a fresh (aligned) empty buffer instead.
-    if codes.is_empty() {
-        return Int64Array::new(ScalarBuffer::from(Vec::new()), None);
-    }
-    let len = codes.len();
-    let bytes = ArrowBuffer::from(codes.into_byte_buffer().into_bytes());
-    let values = ScalarBuffer::new(bytes, 0, len);
-    Int64Array::new(values, None)
+    let bytes = codes.into_arrow_scalar_buffer().into_inner();
+    Int64Array::new(ScalarBuffer::from(bytes), None)
 }
 
 /// Like [`codes_to_ids`], but the `default_graph` code (if any) becomes NULL.

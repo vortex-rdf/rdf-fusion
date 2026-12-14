@@ -320,6 +320,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::common::config::ParquetColumnOptions;
+    use datafusion::common::parquet_config::{DFParquetEncoding, DFParquetStatistics};
     use datafusion::parquet::basic::{Compression, Encoding};
     use datafusion::parquet::file::properties::EnabledStatistics;
     use rdf_fusion_common::QuadComponent;
@@ -614,7 +615,7 @@ mod tests {
         );
 
         let mut base = TableParquetOptions::default();
-        base.global.statistics_enabled = Some("none".to_owned());
+        base.global.statistics_enabled = Some(DFParquetStatistics::None);
         let (_, props) = create_with_page_statistics(&base, gpos(), 1);
         for column in TERM_COLUMNS {
             assert_eq!(
@@ -629,7 +630,7 @@ mod tests {
         let mut base = TableParquetOptions::default();
         base.global.max_row_group_size = 1234;
         base.global.statistics_truncate_length = Some(17);
-        base.global.encoding = Some("plain".to_owned());
+        base.global.encoding = Some(DFParquetEncoding::Plain);
         base.column_specific_options.insert(
             COL_OBJECT.to_owned(),
             ParquetColumnOptions {

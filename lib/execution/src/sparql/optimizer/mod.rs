@@ -41,7 +41,6 @@ use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFin
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_optimizer::output_requirements::OutputRequirements;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use rdf_fusion_common::DFResult;
 use rdf_fusion_extensions::RdfFusionContextView;
@@ -165,8 +164,6 @@ pub fn create_pyhsical_optimizer_rules(
 ///   (e.g., hash partitioning for a partitioned aggregation).
 /// - [`EnsureCooperative`] makes long-running operators yield to the runtime, such that queries can
 ///   be cancelled.
-/// - [`SanityCheckPlan`] does not change the plan but rejects plans that violate the ordering or
-///   distribution requirements of their operators (see [`create_default_physical_optimizers`]).
 fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
     vec![
         Arc::new(OutputRequirements::new_add_mode()),
@@ -174,7 +171,6 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
         Arc::new(SkippableEnsureRequirements::new()),
         Arc::new(OutputRequirements::new_remove_mode()),
         Arc::new(EnsureCooperative::new()),
-        Arc::new(SanityCheckPlan::new()),
     ]
 }
 
@@ -189,11 +185,6 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
 /// - `TopKAggregation` (`LimitAggregation`) and `TopKRepartition` require a sort on a plain
 ///   column. SPARQL's `ORDER BY` always sorts by an expression that computes a sortable encoding
 ///   of the terms.
-///
-/// [`SanityCheckPlan`] is kept, although it only validates the plan. It turns bugs in the planning
-/// (e.g., in custom operators that misreport their requirements) into errors instead of silently
-/// wrong results. For example, a partitioned aggregation without the required hash partitioning
-/// returns duplicate groups. The check is cheap (tens of microseconds for BSBM queries).
 ///
 /// Rules that did not change the plans of the evaluated queries (BSBM, W3C test suite) but
 /// can apply to SPARQL queries are kept. For example, [`SkippableLimitPushdown`] and
@@ -219,7 +210,6 @@ fn create_default_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
         Arc::new(SkippablePushdownSort::new()),
         Arc::new(EnsureCooperative::new()),
         Arc::new(SkippableFilterPushdown::new_post_optimization()),
-        Arc::new(SanityCheckPlan::new()),
     ]
 }
 

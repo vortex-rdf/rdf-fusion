@@ -5,7 +5,7 @@ use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::execution_plan::{CardinalityEffect, LimitBehavior};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -110,9 +110,12 @@ fn is_rewritable_sort(node: &Arc<dyn ExecutionPlan>) -> DFResult<bool> {
         return Ok(true);
     }
     // Check whether `pushdown_sorts` could push this top-k sort into its input.
-    if input.supports_limit_pushdown()
-        && matches!(input.cardinality_effect(), CardinalityEffect::Equal)
-    {
+    let can_push_fetch = match input.limit_behavior() {
+        LimitBehavior::MoveToInput => true,
+        LimitBehavior::Merge => input.fetch().is_none(),
+        _ => false,
+    };
+    if can_push_fetch && matches!(input.cardinality_effect(), CardinalityEffect::Equal) {
         // `pushdown_sorts` only pushes through a `ProjectionExec` when every sort key is a plain
         // `Column` (see `remap_lex_requirement_through_projection`) and, when the projection has no
         // fetch, every projection expression is a plain `Column` (see `handle_projection_pushdown`).

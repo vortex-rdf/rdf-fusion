@@ -21,7 +21,7 @@ use datafusion::physical_expr::expressions::Column as PhysColumn;
 use datafusion::physical_expr::{LexOrdering, LexRequirement};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -238,14 +238,9 @@ impl DeltaQuadsStorageScanPlanBuilder {
         }?;
 
         let config = self.session_state.config_options();
-        let rules = [
-            Arc::new(EnsureRequirements::new()) as Arc<dyn PhysicalOptimizerRule>,
-            Arc::new(SanityCheckPlan::new()) as Arc<dyn PhysicalOptimizerRule>,
-        ];
-        let mut rewritten_plan = initial_plan.scan;
-        for rule in rules {
-            rewritten_plan = rule.optimize(rewritten_plan, config)?;
-        }
+        let rewritten_plan =
+            EnsureRequirements::new().optimize(initial_plan.scan, config)?;
+        check_plan_tree_sanity(&rewritten_plan, &config.optimizer)?;
 
         Ok(QuadPatternScanPlanningResult {
             scan: rewritten_plan,

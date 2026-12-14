@@ -6,7 +6,7 @@ Embeddable SPARQL engine written in Rust on top of Apache DataFusion (forked fro
 
 - Clone with `--recursive` (or run `git submodule update --init`). `testsuite/suites/rdf-tests` is the w3c/rdf-tests submodule; it is fetched into the workspace checkout, not via the network at test time.
 - Git LFS is used (`*.bz2` BSBM query files under `bench/bench_files`). CI installs `git-lfs`; a plain clone that skips LFS will have missing/stub benchmark inputs.
-- Toolchain: `cargo` + `just` + `taplo-cli` (TOML formatter). MSRV is DataFusion's (currently `rust-version = "1.94"`); edition 2024.
+- Toolchain: `cargo` + `just` + `taplo-cli` (TOML formatter). MSRV is DataFusion's (currently `rust-version = "1.95"`); edition 2024.
 
 ## Common commands
 

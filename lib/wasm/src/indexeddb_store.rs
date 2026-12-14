@@ -157,6 +157,7 @@ impl ObjectStore for IndexedDbObjectStore {
             let _ = tx.send(res.map(|_| PutResult {
                 e_tag: None,
                 version: None,
+                extensions: Default::default(),
             }));
         });
 
@@ -250,6 +251,7 @@ impl ObjectStore for IndexedDbObjectStore {
             },
             range,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 
