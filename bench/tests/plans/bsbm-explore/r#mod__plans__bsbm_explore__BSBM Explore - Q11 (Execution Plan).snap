@@ -4,5 +4,7 @@ expression: "&string"
 ---
 DecodeObjectIdsExec: projections=[decode(property) as property, decode(hasValue) as hasValue, decode(isValueOf) as isValueOf]
   UnionExec
-    ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1250> ?property ?hasValue], blank_node_mode=Variable, file_groups={1 group: [[databases/bsbm-1000/quad-tables/GSPO/delta-parquet-file.zstd.parquet]]}, projection=[predicate@2 as property, CAST(object@3 AS Int64;N) as hasValue, NULL as isValueOf], file_type=parquet
-    ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?isValueOf ?property <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1250>], blank_node_mode=Variable, file_groups={1 group: [[]]}, projection=[predicate@2 as property, NULL as hasValue, CAST(subject@1 AS Int64;N) as isValueOf], file_type=parquet, predicate=graph@0 IS NULL AND object@3 = 28075
+    ProjectionExec: expr=[property@0 as property, CAST(hasValue@1 AS Int64;N) as hasValue, NULL as isValueOf]
+      ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1250> ?property ?hasValue], blank_node_mode=Variable, file_groups={1 group: [[databases/bsbm-1000/quad-tables/GSPO/delta-parquet-file.zstd.parquet]]}, projection=[predicate@2 as property, object@3 as hasValue], file_type=parquet
+    ProjectionExec: expr=[property@1 as property, NULL as hasValue, CAST(isValueOf@0 AS Int64;N) as isValueOf]
+      ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?isValueOf ?property <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1250>], blank_node_mode=Variable, file_groups={1 group: [[]]}, projection=[subject@1 as isValueOf, predicate@2 as property], file_type=parquet, predicate=graph@0 IS NULL AND object@3 = 28075
