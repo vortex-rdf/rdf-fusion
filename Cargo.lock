@@ -8440,7 +8440,7 @@ dependencies = [
 [[package]]
 name = "vortex-rdf-core"
 version = "0.16.0"
-source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=452f52d48ac2ba22497a841bb32d3419ab44757b#452f52d48ac2ba22497a841bb32d3419ab44757b"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=25bda0674cc58582cb2e407d110890bc09762948#25bda0674cc58582cb2e407d110890bc09762948"
 dependencies = [
  "async-trait",
  "futures",
@@ -8480,7 +8480,7 @@ dependencies = [
 [[package]]
 name = "vortex-rdf-encoded-search"
 version = "0.16.0"
-source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=452f52d48ac2ba22497a841bb32d3419ab44757b#452f52d48ac2ba22497a841bb32d3419ab44757b"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=25bda0674cc58582cb2e407d110890bc09762948#25bda0674cc58582cb2e407d110890bc09762948"
 dependencies = [
  "fastlanes",
  "self_cell",

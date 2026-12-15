@@ -292,10 +292,12 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_escapes_and_non_ascii() {
-        // Objects whose stored spellings take more than slicing to read, each
-        // beside its term: escapes (control characters are stored as `\u`
-        // escapes), a `^^<` inside a value, an upper-case language tag, an
-        // `xsd:string` typing, the empty literal and a non-ASCII IRI.
+        // Objects, each beside the term it names, decoded from the spellings
+        // the store keeps for them: escapes (`\b` and `\f` kept by name, other
+        // control characters as `\u` escapes), a `^^<` inside a value, the
+        // empty literal and a non-ASCII IRI. The upper-case language tag, the
+        // `xsd:string` typing and the `\U` escape are rewritten before they are
+        // stored (lower case, a simple literal, the character itself).
         let integer = NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap();
         let objects = [
             (
@@ -398,9 +400,17 @@ mod tests {
             let nope =
                 PlainTermScalar::from(NamedNodeRef::new("http://ex/nope").unwrap());
             assert_eq!(fx.dictionary.try_get_object_id(&nope).await.unwrap(), None);
+            // Beside a stored term's code, the error names the missing one.
+            let known = fx
+                .dictionary
+                .encode_term(NamedNodeRef::new("http://ex/a").unwrap().into())
+                .await
+                .unwrap()
+                .unwrap();
+            let missing = u64::from(u32::MAX);
             assert!(matches!(
-                fx.dictionary.decode_terms(&[u32::MAX as u64]).await,
-                Err(VortexStorageError::UnknownCode(_))
+                fx.dictionary.decode_terms(&[known, missing]).await,
+                Err(VortexStorageError::UnknownCode(code)) if code == missing
             ));
         }
     }
