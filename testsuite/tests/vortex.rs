@@ -1,9 +1,11 @@
 #![cfg(test)]
 
+use datafusion::physical_plan::displayable;
 use futures::StreamExt;
 use rdf_fusion::common::RdfFormat;
 use rdf_fusion::execution::RdfFusionContextBuilder;
 use rdf_fusion::execution::results::QueryResults;
+use rdf_fusion::execution::sparql::QueryOptions;
 use rdf_fusion::storage::rdf_files::RdfFileScanOptions;
 use rdf_fusion::storage::vortex::VortexOpenMode;
 use rdf_fusion::store::Store;
@@ -18,6 +20,13 @@ ex:b ex:p ex:c, "x"@en, "x"^^xsd:string .
 ex:u ex:p "line1\nline2 \"q\" \\ é 中文 😀" .
 <http://ex/ä> ex:p ex:a .
 GRAPH ex:g1 { ex:c ex:p ex:a }
+"#;
+
+/// Only default-graph quads, so a scan of the default graph needs no graph check.
+const DEFAULT_ONLY_TRIG: &str = r#"
+@prefix ex: <http://ex/> .
+ex:a ex:p ex:a, ex:b, ex:c .
+ex:b ex:p ex:c ; ex:q ex:a .
 "#;
 
 const NO_DEFAULT_TRIG: &str = r#"
@@ -55,8 +64,8 @@ const LIMIT_QUERIES: [&str; 2] = [
     "SELECT ?s ?o WHERE { ?s <http://ex/p> ?o } LIMIT 4",
 ];
 
-/// Builds a vortex store and a memory store over the same quads.
-async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
+/// Builds a vortex store, opened with `mode`, and a memory store over the same quads.
+async fn stores(trig: &str, partitions: usize, mode: VortexOpenMode) -> (Store, Store) {
     let memory: Store = RdfFusionContextBuilder::new()
         .in_memory()
         .with_single_partition_session_config()
@@ -79,7 +88,7 @@ async fn stores(trig: &str, partitions: usize) -> (Store, Store) {
     let vortex = vortex_store_from_quads(
         quads,
         vec![IndexType::SecondaryByCopy],
-        VortexOpenMode::FileBacked,
+        mode,
         partitions,
         RdfFusionContextBuilder::new(),
     )
@@ -116,7 +125,8 @@ async fn answers(store: &Store, query: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vortex_answers_match_memory() {
     for partitions in [1, 4] {
-        let (vortex, memory) = stores(DATA_TRIG, partitions).await;
+        let (vortex, memory) =
+            stores(DATA_TRIG, partitions, VortexOpenMode::FileBacked).await;
         for q in QUERIES {
             let (mut actual, mut expected) =
                 (answers(&vortex, q).await, answers(&memory, q).await);
@@ -145,7 +155,8 @@ async fn vortex_answers_match_memory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vortex_limits_match_memory_row_counts() {
     for partitions in [1, 4] {
-        let (vortex, memory) = stores(DATA_TRIG, partitions).await;
+        let (vortex, memory) =
+            stores(DATA_TRIG, partitions, VortexOpenMode::FileBacked).await;
         for q in LIMIT_QUERIES {
             let (actual, expected) =
                 (answers(&vortex, q).await, answers(&memory, q).await);
@@ -161,9 +172,68 @@ async fn vortex_limits_match_memory_row_counts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphs_without_a_default_graph() {
-    let (vortex, memory) = stores(NO_DEFAULT_TRIG, 1).await;
+    let (vortex, memory) = stores(NO_DEFAULT_TRIG, 1, VortexOpenMode::FileBacked).await;
     let q = "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }";
     let expected = answers(&memory, q).await;
     assert!(!expected.is_empty());
     assert_eq!(answers(&vortex, q).await, expected);
+}
+
+/// Counts of one pattern over `DEFAULT_ONLY_TRIG`, and whether the scan's statistics answer
+/// them without running it.
+const DEFAULT_ONLY_COUNTS: [(&str, bool); 4] = [
+    ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", true),
+    (
+        "SELECT (COUNT(*) AS ?c) WHERE { ?s <http://ex/p> ?o }",
+        true,
+    ),
+    (
+        "SELECT (COUNT(?o) AS ?c) WHERE { ?s <http://ex/p> ?o }",
+        true,
+    ),
+    // The repeated variable is checked on the codes read.
+    ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?s }", false),
+];
+
+/// Counts over `DATA_TRIG`, as `DEFAULT_ONLY_COUNTS`.
+const DATA_COUNTS: [(&str, bool); 1] = [
+    // The named graphs are kept when the scan first runs.
+    (
+        "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }",
+        false,
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn counts_come_from_the_statistics_of_whole_views() {
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        for partitions in [1, 4] {
+            for (trig, counts) in [
+                (DEFAULT_ONLY_TRIG, &DEFAULT_ONLY_COUNTS[..]),
+                (DATA_TRIG, &DATA_COUNTS[..]),
+            ] {
+                let (vortex, memory) = stores(trig, partitions, mode).await;
+                for &(query, from_statistics) in counts {
+                    let case = format!("{query} ({mode:?}, {partitions} partitions)");
+                    assert_eq!(
+                        answers(&vortex, query).await,
+                        answers(&memory, query).await,
+                        "{case}"
+                    );
+                    let (_, explanation) = vortex
+                        .explain_query_opt(query, QueryOptions::default())
+                        .await
+                        .unwrap();
+                    let plan = displayable(explanation.execution_plan.as_ref())
+                        .indent(true)
+                        .to_string();
+                    assert_eq!(
+                        !plan.contains("VortexQuadScanExec"),
+                        from_statistics,
+                        "{case}:\n{plan}"
+                    );
+                }
+            }
+        }
+    }
 }

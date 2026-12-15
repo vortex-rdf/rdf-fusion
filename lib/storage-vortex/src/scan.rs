@@ -5,9 +5,7 @@ use crate::dynamic_filters::{
     contains_dynamic_filter, hash_lookup_filters, keeps_from_dynamic_filters,
 };
 use crate::pattern::ResolvedPattern;
-use crate::statistics::{
-    limit_statistics, partition_count, partition_share, scan_statistics,
-};
+use crate::statistics::{partition_count, partition_share, scan_statistics};
 use crate::{VortexObjectIdDictionary, VortexStorageError};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::compute::filter_record_batch;
@@ -126,7 +124,6 @@ pub struct VortexQuadScanExec {
     dictionary_id: u64,
     /// The view's statistics, taken at planning.
     view_statistics: ViewStatistics,
-    statistics: Arc<Statistics>,
     /// The most rows the scan's consumer needs (a pushed-down `LIMIT`).
     fetch: Option<usize>,
     /// The number of partitions, at least one.
@@ -162,11 +159,6 @@ impl VortexQuadScanExec {
             "the schema has one field per output column, named after its variable"
         );
         let view_statistics = view.view_statistics()?;
-        let statistics = Arc::new(scan_statistics(
-            &view_statistics,
-            &schema,
-            &resolved.outputs,
-        ));
         let partitions = partition_count(
             options.target_partitions,
             view_statistics.rows.upper_bound,
@@ -185,7 +177,6 @@ impl VortexQuadScanExec {
             options,
             dictionary_id,
             view_statistics,
-            statistics,
             fetch: None,
             partitions,
             dynamic_filters: Vec::new(),
@@ -230,16 +221,15 @@ impl VortexQuadScanExec {
 
     /// The statistics of `partition` (`None` for all), a fair share of the scan's.
     fn statistics_of(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
-        let statistics = match self.fetch {
-            Some(fetch) => Arc::new(limit_statistics(
-                &self.statistics,
-                fetch,
-                self.schema.fields().len() * size_of::<i64>(),
-            )),
-            None => Arc::clone(&self.statistics),
-        };
+        let statistics = scan_statistics(
+            &self.view_statistics,
+            &self.schema,
+            &self.resolved.outputs,
+            self.emits_whole_view(),
+        )
+        .with_fetch(self.fetch, 0, 1)?;
         match partition {
-            None => Ok(statistics),
+            None => Ok(Arc::new(statistics)),
             Some(partition) if partition < self.partitions => {
                 Ok(Arc::new(partition_share(&statistics, self.partitions)))
             }
@@ -248,6 +238,14 @@ impl VortexQuadScanExec {
                 self.partitions
             ),
         }
+    }
+
+    /// Whether the scan emits every row of its view: no residual equality drops rows, and no
+    /// keep narrows the view at the first poll (neither a graph keep nor a dynamic filter's).
+    fn emits_whole_view(&self) -> bool {
+        self.resolved.equalities.is_empty()
+            && self.resolved.graph_keep.is_none()
+            && self.dynamic_filters.is_empty()
     }
 
     /// What the first poll needs, with the metrics of `partition`, which runs it if it is first.
@@ -1204,12 +1202,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn statistics_are_inexact_unless_empty() {
+    async fn a_scan_of_its_whole_view_counts_exactly() {
         for kind in FIXTURE_STORES {
             let fixture = Fixture::new(kind).await;
             let rows = num_rows(&fixture.scan(&default_graph("?s", P, "?o"), None).await);
             match kind {
-                FixtureStore::Resident => assert_eq!(rows, Precision::Inexact(3)),
+                FixtureStore::Resident => assert_eq!(rows, Precision::Exact(3)),
                 // A file-backed view may only know a bound: its filter is still to be run.
                 FixtureStore::FileBacked => assert!(
                     matches!(rows, Precision::Inexact(n) if (3..=6).contains(&n)),
@@ -1219,6 +1217,55 @@ mod tests {
             let empty =
                 num_rows(&fixture.scan(&default_graph(B, "?p", "?o"), None).await);
             assert_eq!(empty, Precision::Exact(0), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_dropped_from_the_view_make_the_count_a_bound() {
+        for kind in FIXTURE_STORES {
+            let generated = Fixture::from_nquads(
+                &generated_nquads(10_000),
+                kind,
+                vec![IndexType::SecondaryByCopy],
+            )
+            .await;
+            let p0 = generated
+                .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+                .await;
+            assert_eq!(num_rows(&p0), Precision::Exact(3_334), "{kind:?}");
+            // The dynamic filters narrow the view at the first poll.
+            let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+            let code = generated.code("<http://ex/s3>").await as i64;
+            let narrowed = pushed(
+                &p0,
+                vec![dynamic(
+                    vec![Arc::clone(&subject)],
+                    between(&subject, code, code),
+                )],
+            );
+            assert_eq!(num_rows(&narrowed), Precision::Inexact(3_334), "{kind:?}");
+            // The repeated variable is checked on the codes read.
+            let repeated = generated.scan(&default_graph("?x", "?p", "?x"), None).await;
+            assert_eq!(
+                scan_of(&repeated).view_statistics.rows.exact,
+                Some(10_000),
+                "{kind:?}"
+            );
+            assert_eq!(num_rows(&repeated), Precision::Inexact(10_000), "{kind:?}");
+            // The named graphs are kept at the first poll.
+            let fixture = Fixture::new(kind).await;
+            let named = fixture
+                .scan(
+                    &pattern(ActiveGraph::AnyNamedGraph, Some("g"), "?s", "?p", "?o"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                scan_of(&named).view_statistics.rows.exact,
+                Some(6),
+                "{kind:?}"
+            );
+            assert_eq!(num_rows(&named), Precision::Inexact(6), "{kind:?}");
         }
     }
 
@@ -1273,9 +1320,8 @@ mod tests {
         let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
         let expected = fixture.rows(partitioned(&plan, 1)).await;
         assert_eq!(expected.len(), 10_000);
-        let Precision::Inexact(total) = num_rows(&plan) else {
-            panic!("a non-empty scan has an inexact row count");
-        };
+        // The scan counts its whole view exactly; a partition's share is an estimate.
+        assert_eq!(num_rows(&plan), Precision::Exact(expected.len()));
         for n in 1..=4 {
             let plan = partitioned(&plan, n);
             assert_eq!(plan.properties().output_partitioning().partition_count(), n);
@@ -1284,7 +1330,7 @@ mod tests {
                 rows.extend(fixture.partition_rows(&plan, partition).await);
                 assert_eq!(
                     partition_num_rows(&plan, Some(partition)),
-                    Precision::Inexact(total.div_ceil(n)),
+                    Precision::Inexact(expected.len().div_ceil(n)),
                     "{n} partitions"
                 );
             }
@@ -1298,7 +1344,7 @@ mod tests {
         let fixture = generated().await;
         let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
         let limited = plan.with_fetch(Some(10)).expect("the scan takes a fetch");
-        assert_eq!(num_rows(&limited), Precision::Inexact(10));
+        assert_eq!(num_rows(&limited), Precision::Exact(10));
         let bytes = StatisticsContext::new()
             .compute(limited.as_ref(), &StatisticsArgs::new())
             .expect("statistics")
