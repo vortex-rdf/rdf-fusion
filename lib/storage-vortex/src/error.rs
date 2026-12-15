@@ -22,8 +22,6 @@ pub enum VortexStorageError {
     ReadOnly,
     #[error("term code {0} is not in the store's dictionary")]
     UnknownCode(u64),
-    #[error("cannot parse the term spelling {spelling:?}: {message}")]
-    InvalidSpelling { spelling: String, message: String },
     #[error("vortex-rdf broke its decode contract: {0}")]
     Corrupt(&'static str),
     #[error(transparent)]
