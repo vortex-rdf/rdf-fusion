@@ -708,7 +708,7 @@ impl BgpPlanner {
             };
 
             // The partition mode is resolved during physical optimization (see
-            // `FastJoinSelection`): by the estimated size of the build side, not by the number of
+            // `JoinSelection`): by the estimated size of the build side, not by the number of
             // partitions that the inputs have now. Storages split their scans at different times
             // (e.g., Parquet scans only later, via `repartitioned`), so the current partition
             // counts would make the same query get different join modes on different storages.

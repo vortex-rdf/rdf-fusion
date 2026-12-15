@@ -232,8 +232,7 @@ pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     let mut session_config = SessionConfig::from_env()?;
 
     // The BGP planner orders the joins (and chooses their build sides) itself. Swapping the
-    // inputs of all joins based on DataFusion's statistics is disabled by default. The inputs of
-    // non-inner joins are still swapped (see `FastJoinSelection`).
+    // inputs of joins based on DataFusion's statistics is disabled by default.
     if std::env::var("DATAFUSION_OPTIMIZER_JOIN_REORDERING").is_err() {
         session_config.options_mut().optimizer.join_reordering = false;
     }
