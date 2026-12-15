@@ -23,9 +23,7 @@ use datafusion::physical_plan::joins::{
 };
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
-};
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::future::try_join_all;
 use rdf_fusion_common::Term;
@@ -709,14 +707,11 @@ impl BgpPlanner {
                 projection
             };
 
-            let partition_mode = if left.output_partitioning().partition_count() <= 1
-                && right.output_partitioning().partition_count() <= 1
-            {
-                PartitionMode::CollectLeft
-            } else {
-                PartitionMode::Partitioned
-            };
-
+            // The partition mode is resolved during physical optimization (see
+            // `FastJoinSelection`): by the estimated size of the build side, not by the number of
+            // partitions that the inputs have now. Storages split their scans at different times
+            // (e.g., Parquet scans only later, via `repartitioned`), so the current partition
+            // counts would make the same query get different join modes on different storages.
             Ok(Arc::new(HashJoinExec::try_new(
                 left,
                 right,
@@ -724,7 +719,7 @@ impl BgpPlanner {
                 None,
                 &JoinType::Inner,
                 Some(projection),
-                partition_mode,
+                PartitionMode::Auto,
                 NullEquality::NullEqualsNothing,
                 false,
             )?))

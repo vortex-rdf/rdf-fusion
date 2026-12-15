@@ -164,6 +164,11 @@ pub struct ParquetStorageOptions {
     /// statistics. The remaining sort columns only have chunk-level statistics, which keeps the
     /// page index small. By default, all columns have page-level statistics.
     pub page_statistics_columns: usize,
+    /// Makes the quad pattern scans plan like the scans of the Vortex storage, such that both
+    /// storages execute the same plans: the scans only take the dynamic filters of joins (no
+    /// other filters and no projections), and a scan is split into one partition per 65,536
+    /// estimated rows (at most `target_partitions`). Meant for comparing the storages.
+    pub vortex_plan_parity: bool,
 }
 
 impl ParquetStorageOptions {
@@ -209,6 +214,7 @@ impl Default for ParquetStorageOptions {
                 DEFAULT_DATA_CACHE_BLOCK_SIZE,
             ),
             page_statistics_columns: 4,
+            vortex_plan_parity: true,
         }
     }
 }
@@ -440,6 +446,13 @@ impl ExtensionOptions for RdfFusionOptions {
                 })?;
                 self.storage.parquet.page_statistics_columns = columns;
             }
+            "storage.parquet.vortex_plan_parity" => {
+                self.storage.parquet.vortex_plan_parity = value.parse().map_err(|e| {
+                    DataFusionError::Configuration(format!(
+                        "Invalid value for storage.parquet.vortex_plan_parity: {e}"
+                    ))
+                })?;
+            }
             "storage.parquet.sort_orders" => {
                 let value = value
                     .split(';')
@@ -565,6 +578,11 @@ impl ExtensionOptions for RdfFusionOptions {
                 key: format!("{}.storage.parquet.page_statistics_columns", Self::PREFIX),
                 value: Some(self.storage.parquet.page_statistics_columns.to_string()),
                 description: "The number of leading sort columns that are written with page-level statistics. The remaining sort columns only have chunk-level statistics, which keeps the page index small. The default (4) writes page-level statistics for all columns.",
+            },
+            ConfigEntry {
+                key: format!("{}.storage.parquet.vortex_plan_parity", Self::PREFIX),
+                value: Some(self.storage.parquet.vortex_plan_parity.to_string()),
+                description: "Whether quad pattern scans plan like the scans of the Vortex storage (only dynamic filters are pushed into a scan, no projections, and one partition per 65,536 estimated rows). Meant for comparing the storages.",
             },
             ConfigEntry {
                 key: format!("{}.storage.parquet.sort_orders", Self::PREFIX),
@@ -731,7 +749,7 @@ mod tests {
     #[test]
     fn test_env_mappings() {
         let mappings = RdfFusionOptions::env_mappings();
-        assert_eq!(mappings.len(), 19);
+        assert_eq!(mappings.len(), 20);
         assert!(mappings.iter().any(|(env, id)| {
             env == "RDF_FUSION_STORAGE_DELTA_LOG_MAX_AGE"
                 && id == "storage.delta.log_max_age"
@@ -812,7 +830,7 @@ mod tests {
     fn test_config_extension_options() {
         let config = RdfFusionOptions::default();
         let entries = config.entries();
-        assert_eq!(entries.len(), 19);
+        assert_eq!(entries.len(), 20);
     }
 
     #[test]

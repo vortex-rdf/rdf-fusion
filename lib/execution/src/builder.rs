@@ -237,6 +237,22 @@ pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     if std::env::var("DATAFUSION_OPTIMIZER_JOIN_REORDERING").is_err() {
         session_config.options_mut().optimizer.join_reordering = false;
     }
+    // Storages report inexact row counts even when they know them (otherwise, DataFusion's
+    // `AggregateStatistics` would fold aggregates into literals that are not RDF terms). Without
+    // this option, DataFusion treats inexact counts like unknown ones when deciding whether to
+    // repartition, and adds round-robin repartitioning on top of small scans. Then, the same
+    // query gets different plans on storages whose scans report exact counts at that point and
+    // on those that do not.
+    if std::env::var(
+        "DATAFUSION_EXECUTION_USE_ROW_NUMBER_ESTIMATES_TO_OPTIMIZE_PARTITIONING",
+    )
+    .is_err()
+    {
+        session_config
+            .options_mut()
+            .execution
+            .use_row_number_estimates_to_optimize_partitioning = true;
+    }
     if std::env::var("DATAFUSION_OPTIMIZER_HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE").is_err() {
         session_config
             .options_mut()

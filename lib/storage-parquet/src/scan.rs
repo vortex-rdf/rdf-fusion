@@ -41,6 +41,8 @@ pub(crate) const BYTES_SCANNED_PLANNING: &str = "bytes_scanned_planning";
 const SWITCH_BYTES_SCANNED_PLANNING: &str = "switch_bytes_scanned_planning";
 /// The time spent deciding whether to switch the quad table (see `QuadTableSwitch`).
 const SWITCH_DECISION_TIME: &str = "switch_decision_time";
+/// The estimated rows per partition of a scan with `vortex_plan_parity`, as in the Vortex storage.
+const PARITY_MIN_ROWS_PER_PARTITION: usize = 65_536;
 
 /// A filter pushed down into a [`ParquetQuadScanExec`] from a parent operator.
 #[derive(Debug, Clone)]
@@ -93,6 +95,9 @@ pub struct ParquetQuadScanExec {
     planning_metrics: ExecutionPlanMetricsSet,
     quad_table_switch: Option<QuadTableSwitch>,
     pushdowns: Vec<Pushdown>,
+    /// Whether the scan plans like a scan of the Vortex storage (see
+    /// `ParquetStorageOptions::vortex_plan_parity`).
+    vortex_plan_parity: bool,
 }
 
 impl ParquetQuadScanExec {
@@ -101,6 +106,7 @@ impl ParquetQuadScanExec {
         inner: Arc<DataSourceExec>,
         planning_metrics: ExecutionPlanMetricsSet,
         quad_table_switch: Option<QuadTableSwitch>,
+        vortex_plan_parity: bool,
     ) -> DFResult<Self> {
         Ok(Self {
             quad_pattern,
@@ -108,6 +114,7 @@ impl ParquetQuadScanExec {
             planning_metrics,
             quad_table_switch,
             pushdowns: Vec::new(),
+            vortex_plan_parity,
         })
     }
 
@@ -206,6 +213,13 @@ impl ParquetQuadScanExec {
         Ok(target_partitions.min((*estimated_bytes / min_size).max(1)))
     }
 
+    /// Returns whether a parent filter may be pushed into the inner scan. Expensive UDF filters are
+    /// never pushed, and with `vortex_plan_parity` only the dynamic filters of joins are.
+    fn is_pushable(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        !contains_udf(filter)
+            && (!self.vortex_plan_parity || contains_dynamic_filter(filter))
+    }
+
     fn wrap_inner(&self, inner: Arc<dyn ExecutionPlan>) -> Option<Arc<Self>> {
         let downcast = inner.downcast_ref::<DataSourceExec>()?;
         Some(Arc::new(Self {
@@ -217,7 +231,37 @@ impl ParquetQuadScanExec {
                 .as_ref()
                 .map(QuadTableSwitch::reset),
             pushdowns: self.pushdowns.clone(),
+            vortex_plan_parity: self.vortex_plan_parity,
         }))
+    }
+
+    /// With `vortex_plan_parity`, splits the scan into one partition per
+    /// [`PARITY_MIN_ROWS_PER_PARTITION`] estimated rows (at most `target_partitions`), like the
+    /// Vortex storage. Returns [`None`] if the scan already has as many partitions.
+    pub(crate) fn repartitioned_by_rows(
+        &self,
+        target_partitions: usize,
+        config: &ConfigOptions,
+    ) -> DFResult<Option<Arc<Self>>> {
+        let statistics =
+            StatisticsContext::new().compute(self, &StatisticsArgs::new())?;
+        let partitions = match statistics.num_rows.get_value() {
+            Some(rows) => target_partitions
+                .min(rows.div_ceil(PARITY_MIN_ROWS_PER_PARTITION))
+                .max(1),
+            None => target_partitions,
+        };
+        let current_partitions =
+            self.properties().output_partitioning().partition_count();
+        if partitions <= current_partitions {
+            return Ok(None);
+        }
+
+        // DataFusion does not split scans below `repartition_file_min_size` bytes.
+        let mut config = config.clone();
+        config.optimizer.repartition_file_min_size = 1;
+        let inner = self.inner.repartitioned(partitions, &config)?;
+        Ok(inner.and_then(|new_inner| self.wrap_inner(new_inner)))
     }
 }
 
@@ -293,6 +337,11 @@ impl ExecutionPlan for ParquetQuadScanExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if self.vortex_plan_parity {
+            return Ok(self
+                .repartitioned_by_rows(target_partitions, config)?
+                .map(|p| p as Arc<dyn ExecutionPlan>));
+        }
         let target_partitions = self.limit_partitions(target_partitions, config)?;
         let current_partitions =
             self.properties().output_partitioning().partition_count();
@@ -425,6 +474,9 @@ impl ExecutionPlan for ParquetQuadScanExec {
         &self,
         projection: &ProjectionExec,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if self.vortex_plan_parity {
+            return Ok(None);
+        }
         let inner = self.inner.try_swapping_with_projection(projection)?;
         Ok(inner.and_then(|new_inner| {
             let mut wrapped = self.wrap_inner(new_inner)?.as_ref().clone();
@@ -465,7 +517,7 @@ impl ExecutionPlan for ParquetQuadScanExec {
 
         let is_pushable: Vec<bool> = parent_filters
             .iter()
-            .map(|expr| !contains_udf(expr))
+            .map(|expr| self.is_pushable(expr))
             .collect();
 
         if !is_pushable.iter().any(|&p| p) {
@@ -478,7 +530,7 @@ impl ExecutionPlan for ParquetQuadScanExec {
         let mut child_pushdown_result = child_pushdown_result;
         child_pushdown_result
             .parent_filters
-            .retain(|f| !contains_udf(&f.filter));
+            .retain(|f| self.is_pushable(&f.filter));
         let candidate_filters: Vec<_> = child_pushdown_result
             .parent_filters
             .iter()
@@ -616,4 +668,10 @@ fn count_metric(name: &'static str, value: usize) -> Arc<Metric> {
         },
         None,
     ))
+}
+
+/// Returns whether `expr` contains a [`DynamicFilterPhysicalExpr`].
+fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.is::<DynamicFilterPhysicalExpr>()
+        || expr.children().into_iter().any(contains_dynamic_filter)
 }
