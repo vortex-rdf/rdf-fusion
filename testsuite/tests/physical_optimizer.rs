@@ -125,15 +125,14 @@ struct SuiteStats {
 
 impl SuiteStats {
     fn assert_all_fast_paths_exercised(&self) {
-        for (name, stats) in [("SkippableEnsureRequirements", &self.ensure_requirements)] {
-            let invocations = stats.invocations.load(Ordering::Relaxed);
-            let unchanged = stats.unchanged.load(Ordering::Relaxed);
-            let changed = stats.changed.load(Ordering::Relaxed);
-            assert!(
-                invocations > 0 && unchanged > 0 && changed > 0,
-                "Expected {name} to exercise both unchanged and changed paths, got invocations={invocations}, unchanged={unchanged}, changed={changed}"
-            );
-        }
+        let stats = &self.ensure_requirements;
+        let invocations = stats.invocations.load(Ordering::Relaxed);
+        let unchanged = stats.unchanged.load(Ordering::Relaxed);
+        let changed = stats.changed.load(Ordering::Relaxed);
+        assert!(
+            invocations > 0 && unchanged > 0 && changed > 0,
+            "Expected SkippableEnsureRequirements to exercise both unchanged and changed paths, got invocations={invocations}, unchanged={unchanged}, changed={changed}"
+        );
         for (name, stats) in [
             (
                 "LimitPushdown + SinglePassProjectionPushdown",
