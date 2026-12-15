@@ -121,9 +121,6 @@ fn ensure_same_term(expected: &[u8], actual: &[u8]) -> Result<(), LocalObjectIdE
 }
 
 /// A [`LocalObjectIdDictionary`] backed by redb and a file of compressed term blocks.
-///
-/// See the [module documentation](super) for the storage layout. Use the
-/// [`LocalDictionaryBuilder`](super::LocalDictionaryBuilder) to create instances.
 #[derive(Clone)]
 pub struct RedbLocalObjectIdDictionary {
     storage: Arc<DictionaryStorage>,
