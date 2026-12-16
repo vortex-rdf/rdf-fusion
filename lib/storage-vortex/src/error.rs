@@ -12,10 +12,6 @@ pub enum VortexStorageError {
         "the vortex storage needs a Dictionary-layout store, but this store uses the {0:?} layout"
     )]
     UnsupportedLayout(LayoutStrategy),
-    #[error(
-        "the vortex storage needs a store without an append tail, but this store has {0} tail rows"
-    )]
-    AppendTail(usize),
     #[error("the store has no term dictionary")]
     MissingDictionary,
     #[error("the vortex storage is read-only")]

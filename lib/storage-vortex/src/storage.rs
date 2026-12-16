@@ -27,7 +27,7 @@ pub enum VortexOpenMode {
     InMemory,
 }
 
-/// A read-only quad storage over a vortex-rdf Dictionary store without an append tail.
+/// A read-only quad storage over a vortex-rdf Dictionary store.
 #[derive(Clone)]
 pub struct VortexQuadStorage {
     snapshot: Arc<VortexQuadStorageSnapshot>,
@@ -58,15 +58,11 @@ impl VortexQuadStorage {
         Self::from_store(store).await
     }
 
-    /// Wraps `store`, which must have the Dictionary layout, no append tail and a dictionary.
+    /// Wraps `store`, which must have the Dictionary layout and a dictionary.
     pub async fn from_store(store: VortexRdfStore) -> Result<Self, VortexStorageError> {
         let layout = store.layout();
         if layout != LayoutStrategy::Dictionary {
             return Err(VortexStorageError::UnsupportedLayout(layout));
-        }
-        let tail_len = store.tail_len();
-        if tail_len > 0 {
-            return Err(VortexStorageError::AppendTail(tail_len));
         }
         let reader = store
             .dict_reader()
@@ -173,22 +169,6 @@ mod tests {
                 error,
                 VortexStorageError::UnsupportedLayout(LayoutStrategy::Default)
             ),
-            "{error:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_an_append_tail() {
-        let fixture = fixture().await;
-        let quad = RdfParser::from_format(RdfFormat::NQuads)
-            .for_slice(b"<http://ex/z> <http://ex/p> <http://ex/z> .\n")
-            .next()
-            .expect("one quad")
-            .expect("valid N-Quads");
-        let store = fixture.store.add_quad(quad).await.expect("quad appends");
-        let error = VortexQuadStorage::from_store(store).await.unwrap_err();
-        assert!(
-            matches!(error, VortexStorageError::AppendTail(1)),
             "{error:?}"
         );
     }
