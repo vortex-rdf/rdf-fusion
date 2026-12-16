@@ -341,6 +341,12 @@ impl GroupsAccumulator for SparqlSumGroupsAccumulator {
         self.update_batch_impl::<false>(states, group_indices, None, total_num_groups)
     }
 
+    /// Converts each row of a batch to the state of a group that consists only of this row.
+    ///
+    /// DataFusion calls this instead of [`Self::update_batch`] once it skips the partial
+    /// aggregation, as there are almost as many groups as rows. The states are then combined in
+    /// [`Self::merge_batch`] of the final aggregation. Hence, the result must have one state per
+    /// row, even if the row does not contribute to the sum.
     fn convert_to_state(
         &self,
         values: &[ArrayRef],
@@ -352,8 +358,9 @@ impl GroupsAccumulator for SparqlSumGroupsAccumulator {
             return Ok(vec![Arc::clone(&values[0])]);
         }
 
-        // A null state represents an error, while null values and filtered rows must be ignored.
-        // Hence, they cannot be passed on. Instead, compute the state of one group per row.
+        // Values are valid states, except for unbound values: they must be ignored, while a null
+        // state represents an error. Hence, let `update_batch` compute the states, with a separate
+        // group for each row.
         let num_rows = array.len();
         let group_indices = (0..num_rows).collect::<Vec<_>>();
         let mut groups = Self::new(Arc::clone(&self.encoding));
@@ -370,16 +377,15 @@ impl GroupsAccumulator for SparqlSumGroupsAccumulator {
 mod tests {
     use super::*;
     use crate::test_utils::evaluate_aggregate_with_args_for_test;
-    use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::arrow::compute::concat;
+    use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::util::pretty::pretty_format_columns;
     use datafusion::logical_expr::col;
     use insta::assert_snapshot;
     use rdf_fusion_common::Numeric;
     use rdf_fusion_encoding::EncodingArray;
     use rdf_fusion_encoding::typed_family::{
-        NumericFamilyArray, NumericFamilyArrayElementBuilder, StringFamilyArray,
-        TypedFamilyArray, TypedFamilyEncoding,
+        NumericFamilyArray, NumericFamilyArrayElementBuilder, TypedFamilyArray,
+        TypedFamilyEncoding,
     };
     use std::sync::Arc;
 
@@ -530,78 +536,6 @@ mod tests {
         "
         );
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_groups_accumulator_convert_to_state() -> Result<()> {
-        let encoding = Arc::new(TypedFamilyEncoding::default());
-        let integers = NumericFamilyArray::new_integers(Int64Array::from(vec![
-            Some(10),
-            None,
-            Some(30),
-            Some(40),
-        ]));
-        let integers = encoding
-            .create_array_from_family(integers)?
-            .into_array_ref();
-        let strings = StringFamilyArray::try_new(
-            StringArray::from(vec!["a"]),
-            StringArray::from(vec![None::<&str>]),
-        )?;
-        let strings = encoding.create_array_from_family(strings)?.into_array_ref();
-        let values = concat(&[&integers, &strings])?;
-        let filter = BooleanArray::from(vec![
-            Some(true),
-            Some(true),
-            Some(false),
-            None,
-            Some(true),
-        ]);
-
-        // Every row is its own group. Only the string is an error.
-        assert_snapshot!(
-            merge_converted_state(&encoding, &values, None)?,
-            @"
-        +-----------------------------------+
-        | result                            |
-        +-----------------------------------+
-        | {rdf-fusion.numeric={integer=10}} |
-        | {rdf-fusion.numeric={integer=0}}  |
-        | {rdf-fusion.numeric={integer=30}} |
-        | {rdf-fusion.numeric={integer=40}} |
-        | {rdf-fusion.null=}                |
-        +-----------------------------------+
-        ");
-        // Filtered rows are ignored but still have a state.
-        assert_snapshot!(
-            merge_converted_state(&encoding, &values, Some(&filter))?,
-            @"
-        +-----------------------------------+
-        | result                            |
-        +-----------------------------------+
-        | {rdf-fusion.numeric={integer=10}} |
-        | {rdf-fusion.numeric={integer=0}}  |
-        | {rdf-fusion.numeric={integer=0}}  |
-        | {rdf-fusion.numeric={integer=0}}  |
-        | {rdf-fusion.null=}                |
-        +-----------------------------------+
-        ");
-        Ok(())
-    }
-
-    /// Converts `values` to states, merges each of them into its own group, and returns the
-    /// pretty-printed sums.
-    fn merge_converted_state(
-        encoding: &TypedFamilyEncodingRef,
-        values: &ArrayRef,
-        filter: Option<&BooleanArray>,
-    ) -> Result<String> {
-        let mut acc = SparqlSumGroupsAccumulator::new(Arc::clone(encoding));
-        let state = acc.convert_to_state(&[Arc::clone(values)], filter)?;
-        let groups = (0..values.len()).collect::<Vec<_>>();
-        acc.merge_batch(&state, &groups, values.len())?;
-        let sums = acc.evaluate(EmitTo::All)?;
-        Ok(pretty_format_columns("result", &[sums])?.to_string())
     }
 
     /// Executes a test and returns the pretty-printed result.

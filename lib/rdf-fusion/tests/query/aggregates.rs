@@ -1,4 +1,4 @@
-use super::StoreTestContext;
+use crate::common::StoreTestContext;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
@@ -10,21 +10,23 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn sum_ignores_unbound_values_if_partial_aggregation_is_skipped() {
-    let ctx = store_with_subjects_of_value_one().await;
+async fn sum_and_avg_ignore_unbound_values_if_partial_aggregation_is_skipped() {
+    let ctx = store_with_subjects_of_value("1").await;
     assert_eq!(aggregate_per_subject(&ctx, "SUM").await, ["1"]);
-}
-
-#[tokio::test]
-async fn avg_ignores_unbound_values_if_partial_aggregation_is_skipped() {
-    let ctx = store_with_subjects_of_value_one().await;
     assert_eq!(aggregate_per_subject(&ctx, "AVG").await, ["1"]);
 }
 
-/// Creates a store with many subjects that all have the value 1.
-async fn store_with_subjects_of_value_one() -> StoreTestContext {
+#[tokio::test]
+async fn sum_and_avg_of_strings_are_errors_if_partial_aggregation_is_skipped() {
+    let ctx = store_with_subjects_of_value("'a string'").await;
+    assert_eq!(aggregate_per_subject(&ctx, "SUM").await, ["unbound"]);
+    assert_eq!(aggregate_per_subject(&ctx, "AVG").await, ["unbound"]);
+}
+
+/// Creates a store with many subjects that all have the given `value`.
+async fn store_with_subjects_of_value(value: &str) -> StoreTestContext {
     let quads = (0..400)
-        .map(|i| format!("ex:s{i} a ex:Subject ; ex:value 1 .\n"))
+        .map(|i| format!("ex:s{i} a ex:Subject ; ex:value {value} .\n"))
         .collect::<String>();
 
     let ctx =
@@ -47,12 +49,12 @@ fn skip_partial_aggregation_early() -> SessionConfig {
 }
 
 /// Aggregates the values of each subject and returns the distinct results.
-///
-/// The first branch of the `UNION` adds an unbound `?value` to each subject.
 async fn aggregate_per_subject(ctx: &StoreTestContext, aggregate: &str) -> Vec<String> {
     let query = format!(
         "PREFIX ex: <http://example.org/>
         SELECT ({aggregate}(?value) AS ?result) WHERE {{
+            # The first branch does not bind ?value. Hence, the group of each subject consists of a
+            # row with an unbound value and a row with the actual value.
             {{ ?s a ex:Subject }} UNION {{ ?s ex:value ?value }}
         }} GROUP BY ?s"
     );
