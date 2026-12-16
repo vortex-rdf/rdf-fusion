@@ -34,6 +34,9 @@ pub struct StorageConfigArgs {
     /// - file store [`file://`]
     /// - S3-compatible object store [`s3a://[bucket].[endpoint]/path`]. S3 credentials are set via
     ///   the environment variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+    ///
+    /// A `vortex` storage needs a local `.vortex` file (a path or a `file://` location) that was
+    /// built with the Dictionary layout.
     #[arg(long)]
     pub location: String,
     /// The encoding to use for the storage.
@@ -41,8 +44,29 @@ pub struct StorageConfigArgs {
     /// Supported encodings:
     /// - *plain-term*: Use the plain term encoding.
     /// - *string*: Use the string encoding.
-    #[arg(long, default_value = "string")]
-    pub encoding: String,
+    /// - *object-id*: Use the object id encoding (only the `delta-quads` and `vortex` storages).
+    ///
+    /// The default depends on the storage type: `object-id` for `vortex` and `string` otherwise.
+    #[arg(long)]
+    pub encoding: Option<String>,
+    /// Loads the vortex store whole into memory (only for the `vortex` storage). Without it,
+    /// the store is file-backed: it reads the file on demand.
+    ///
+    /// The environment variable `RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION` (a positive integer,
+    /// 65536 by default) sets the fewest rows that a vortex scan partition holds.
+    #[arg(long)]
+    pub vortex_in_memory: bool,
+}
+
+impl StorageConfigArgs {
+    /// The configured encoding, or the default of the storage type.
+    pub fn encoding_or_default(&self) -> &str {
+        match (&self.encoding, &self.storage_type) {
+            (Some(encoding), _) => encoding,
+            (None, QuadStorageType::Vortex) => "object-id",
+            (None, _) => "string",
+        }
+    }
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]
@@ -53,11 +77,13 @@ pub enum QuadStorageType {
     DeltaQuads,
     /// Directly queries a set of Parquet files.
     Parquet,
+    /// Serves a read-only vortex-rdf store: a `.vortex` file with the Dictionary layout.
+    Vortex,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// Start RDF Fusion HTTP server in read-write mode
+    /// Start RDF Fusion HTTP server (read-only for the vortex storage)
     Serve {
         /// Host and port to listen to
         #[arg(short, long, default_value = "0.0.0.0:7878", value_hint = ValueHint::Hostname)]
