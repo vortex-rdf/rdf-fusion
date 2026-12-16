@@ -59,16 +59,6 @@ impl ResolvedPattern {
                 .as_ref()
                 .is_none_or(|keep| keep.admits(default))
     }
-
-    /// Whether the match slot of `column` holds a constant.
-    pub fn is_bound(&self, column: QuadColumn) -> bool {
-        match column {
-            QuadColumn::S => self.subject.is_some(),
-            QuadColumn::P => self.predicate.is_some(),
-            QuadColumn::O => self.object.is_some(),
-            QuadColumn::G => self.graph.is_some(),
-        }
-    }
 }
 
 /// The outcome of resolving a pattern.
