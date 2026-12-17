@@ -6,18 +6,18 @@ use datafusion::arrow::datatypes::Int64Type;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::{TryStreamExt, stream};
-use oxrdfio::{RdfFormat, RdfParser};
+use futures::TryStreamExt;
+use oxrdfio::RdfFormat;
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, NamedNode, NamedNodePattern, QuadPattern, Term,
     TermPattern, TriplePattern, Variable,
 };
 use rdf_fusion_extensions::storage::QuadStorage;
+use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::Arc;
-use vortex_rdf_core::{
-    Indexes, LayoutStrategy, RawQuad, TermCode, VortexRdfError, VortexRdfStore,
-};
+use vortex_rdf_core::common::terms::parse_quads_from_reader;
+use vortex_rdf_core::{Indexes, LayoutStrategy, TermCode, VortexRdfStore};
 
 pub(crate) const FIXTURE_NQUADS: &str = "\
 <http://ex/a> <http://ex/p> <http://ex/b> .
@@ -52,7 +52,10 @@ pub(crate) const FIXTURE_STORES: [FixtureStore; 2] =
 
 pub(crate) struct Fixture {
     pub store: VortexRdfStore,
+    /// The dictionary of `storage`.
     pub dictionary: Arc<VortexObjectIdDictionary>,
+    /// The storage over `store`, which `scan` plans through.
+    pub storage: VortexQuadStorage,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -60,18 +63,12 @@ impl Fixture {
     /// Builds a Dictionary store from N-Quads, resident or written to a file and opened
     /// file-backed.
     pub async fn from_nquads(nquads: &str, kind: FixtureStore, indexes: Indexes) -> Self {
-        let quads: Vec<Result<RawQuad, VortexRdfError>> =
-            RdfParser::from_format(RdfFormat::NQuads)
-                .for_slice(nquads.as_bytes())
-                .map(|quad| Ok(RawQuad::from_quad(&quad.expect("valid N-Quads"))))
-                .collect();
-        let built = VortexRdfStore::from_quads(
-            stream::iter(quads),
-            LayoutStrategy::Dictionary,
-            indexes,
-        )
-        .await
-        .expect("store builds");
+        let quads =
+            parse_quads_from_reader(Cursor::new(nquads.to_owned()), RdfFormat::NQuads);
+        let built =
+            VortexRdfStore::from_quads(quads, LayoutStrategy::Dictionary, indexes)
+                .await
+                .expect("store builds from valid N-Quads");
 
         let (store, dir) = match kind {
             FixtureStore::Resident => (built, None),
@@ -86,17 +83,13 @@ impl Fixture {
                 (store, Some(dir))
             }
         };
-        let reader = store
-            .dict_reader()
-            .expect("Dictionary store has a dictionary");
-        let dictionary = Arc::new(
-            VortexObjectIdDictionary::new(reader)
-                .await
-                .expect("dictionary opens"),
-        );
+        let storage = VortexQuadStorage::from_store(store.clone())
+            .await
+            .expect("storage opens");
         Self {
             store,
-            dictionary,
+            dictionary: Arc::clone(storage.dictionary()),
+            storage,
             _dir: dir,
         }
     }
@@ -121,13 +114,10 @@ impl Fixture {
         pattern: &QuadPattern,
         projection: Option<Vec<usize>>,
     ) -> Arc<dyn ExecutionPlan> {
-        let storage = VortexQuadStorage::from_store(self.store.clone())
-            .await
-            .expect("storage opens");
         let state =
             SessionContext::new_with_config(SessionConfig::new().with_batch_size(2))
                 .state();
-        storage
+        self.storage
             .snapshot()
             .await
             .expect("snapshot")

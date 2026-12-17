@@ -182,7 +182,6 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use crate::VortexQuadStorage;
     use crate::test_util::{FIXTURE_STORES, Fixture, FixtureStore, quad_pattern};
     use datafusion::common::stats::Precision;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
@@ -208,11 +207,8 @@ mod tests {
     async fn named_graphs_exclude_the_default_graph() {
         for kind in FIXTURE_STORES {
             let fixture = Fixture::new(kind).await;
-            let storage = VortexQuadStorage::from_store(fixture.store.clone())
-                .await
-                .expect("storage opens");
             let state = SessionContext::new().state();
-            let snapshot = storage.snapshot().await.expect("snapshot");
+            let snapshot = fixture.storage.snapshot().await.expect("snapshot");
             let graphs = snapshot.named_graphs(&state).await.expect("graphs");
             assert_eq!(
                 fixture.rows(graphs).await,
@@ -228,11 +224,8 @@ mod tests {
     #[tokio::test]
     async fn scan_schema_matches_the_pattern_schema() {
         let fixture = Fixture::new(FixtureStore::Resident).await;
-        let storage = VortexQuadStorage::from_store(fixture.store.clone())
-            .await
-            .expect("storage opens");
         let state = SessionContext::new().state();
-        let snapshot = storage.snapshot().await.expect("snapshot");
+        let snapshot = fixture.storage.snapshot().await.expect("snapshot");
         let pattern = pattern(
             ActiveGraph::AnyNamedGraph,
             Some("g"),
@@ -240,7 +233,7 @@ mod tests {
             "<http://ex/p>",
             "?o",
         );
-        let encoding: QuadStorageEncoding = storage.encoding();
+        let encoding: QuadStorageEncoding = fixture.storage.encoding();
         let full = compute_quad_pattern_schema(&pattern, &encoding);
         let plan = snapshot
             .scan_quad_pattern(&pattern, None, &state)

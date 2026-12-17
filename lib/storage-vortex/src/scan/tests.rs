@@ -394,13 +394,30 @@ async fn rows_dropped_from_the_view_make_the_count_a_bound() {
 }
 
 #[tokio::test]
-async fn explain_names_the_served_access_path() {
-    for kind in FIXTURE_STORES {
-        let fixture = Fixture::new(kind).await;
-        let plan = fixture.scan(&default_graph(A, "?p", "?o"), None).await;
-        let line = displayable(plan.as_ref()).one_line().to_string();
-        assert!(line.starts_with("VortexQuadScanExec: "), "{kind:?}: {line}");
-        assert!(line.contains("served=base"), "{kind:?}: {line}");
+async fn explain_shows_the_access_path_and_the_pushdowns() {
+    let fixture = Fixture::new(FixtureStore::Resident).await;
+    let plan = fixture.scan(&default_graph(A, "?p", "?o"), None).await;
+    let line = displayable(plan.as_ref()).one_line().to_string();
+    assert!(line.starts_with("VortexQuadScanExec: "), "{line}");
+    assert!(line.contains("served=base"), "{line}");
+
+    let plan = partitioned(&plan, 4)
+        .with_fetch(Some(10))
+        .expect("the scan takes a fetch");
+    let predicate: Arc<dyn PhysicalExpr> = Arc::new(Column::new("p", 0));
+    let plan = pushed(&plan, vec![dynamic(vec![predicate], lit(true))]);
+    let line = displayable(plan.as_ref()).one_line().to_string();
+    for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+    assert!(!line.contains("dictionary_id"), "{line}");
+    assert!(plan.properties().output_ordering().is_none());
+
+    // Only the verbose form names the generation and the dictionary.
+    let verbose = displayable(plan.as_ref()).indent(true).to_string();
+    let id = fixture.dictionary.dictionary_id();
+    for expected in ["generation=".to_owned(), format!("dictionary_id={id}")] {
+        assert!(verbose.contains(&expected), "{expected}: {verbose}");
     }
 }
 
@@ -545,39 +562,37 @@ async fn range_keeps_are_measured_and_covering_ones_skipped() {
 }
 
 #[tokio::test]
-async fn reset_state_drops_the_dynamic_filters() {
-    let fixture = generated().await;
-    let plan = fixture
-        .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
-        .await;
-    let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
-    let code = fixture.code("<http://ex/s3>").await as i64;
-    let narrowed = pushed(
-        &plan,
-        vec![dynamic(
-            vec![Arc::clone(&subject)],
-            between(&subject, code, code),
-        )],
-    );
-    assert_eq!(fixture.row_count(Arc::clone(&narrowed)).await, 1);
-    let reset = narrowed.reset_state().expect("the state resets");
-    assert!(scan_of(&reset).dynamic_filters.is_empty());
-    assert_eq!(fixture.row_count(reset).await, 3_334);
-}
+async fn reset_state_drops_the_dynamic_filters_and_reruns_the_first_poll() {
+    for kind in FIXTURE_STORES {
+        let fixture = Fixture::new(kind).await;
+        // The graph keep, and the subject keep of the dynamic filter, run at the first poll.
+        let named = pattern(ActiveGraph::AnyNamedGraph, Some("g"), "?s", "?p", "?o");
+        let plan = fixture.scan(&named, None).await;
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 1));
+        let code = fixture.code(C).await as i64;
+        let narrowed = pushed(
+            &plan,
+            vec![dynamic(
+                vec![Arc::clone(&subject)],
+                between(&subject, code, code),
+            )],
+        );
+        assert_eq!(
+            fixture.rows(Arc::clone(&narrowed)).await,
+            spelled(&[&[G1, C, P, A]]),
+            "{kind:?}"
+        );
+        assert_eq!(metric(&narrowed, "keeps_applied"), Some(2), "{kind:?}");
 
-#[tokio::test]
-async fn verbose_explain_shows_the_generation_and_the_dictionary() {
-    let fixture = generated().await;
-    let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
-    let verbose = displayable(plan.as_ref()).indent(true).to_string();
-    let id = fixture.dictionary.dictionary_id();
-    assert!(verbose.contains("generation="), "{verbose}");
-    assert!(
-        verbose.contains(&format!("dictionary_id={id}")),
-        "{verbose}"
-    );
-    let concise = displayable(plan.as_ref()).one_line().to_string();
-    assert!(!concise.contains("dictionary_id"), "{concise}");
+        let reset = narrowed.reset_state().expect("the state resets");
+        assert!(scan_of(&reset).dynamic_filters.is_empty(), "{kind:?}");
+        assert_eq!(
+            fixture.rows(Arc::clone(&reset)).await,
+            spelled(&[&[G1, C, P, A], &[G2, D, P, X_EN]]),
+            "{kind:?}"
+        );
+        assert_eq!(metric(&reset, "keeps_applied"), Some(1), "{kind:?}");
+    }
 }
 
 #[tokio::test]
@@ -642,36 +657,6 @@ async fn dynamic_keeps_narrow_without_losing_rows() {
     let unchanged = pushed(&plan, vec![dynamic(vec![other], filter)]);
     assert_eq!(fixture.row_count(Arc::clone(&unchanged)).await, 3_334);
     assert_eq!(metric(&unchanged, "keeps_applied"), Some(0));
-}
-
-#[tokio::test]
-async fn explain_lists_the_pushdowns() {
-    let fixture = Fixture::new(FixtureStore::Resident).await;
-    let plan = fixture.scan(&default_graph("?s", "?p", "?o"), None).await;
-    let plan = partitioned(&plan, 4)
-        .with_fetch(Some(10))
-        .expect("the scan takes a fetch");
-    let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
-    let plan = pushed(&plan, vec![dynamic(vec![subject], lit(true))]);
-    let line = displayable(plan.as_ref()).one_line().to_string();
-    for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
-        assert!(line.contains(expected), "{expected}: {line}");
-    }
-    assert!(plan.properties().output_ordering().is_none());
-}
-
-#[tokio::test]
-async fn reset_state_reruns_the_first_poll() {
-    for kind in FIXTURE_STORES {
-        let fixture = Fixture::new(kind).await;
-        // The graph keep runs at the first poll.
-        let named = pattern(ActiveGraph::AnyNamedGraph, Some("g"), "?s", "?p", "?o");
-        let plan = fixture.scan(&named, None).await;
-        let rows = fixture.rows(Arc::clone(&plan)).await;
-        let reset = Arc::clone(&plan).reset_state().expect("the state resets");
-        assert_eq!(fixture.rows(Arc::clone(&reset)).await, rows, "{kind:?}");
-        assert_eq!(metric(&reset, "keeps_applied"), Some(1), "{kind:?}");
-    }
 }
 
 #[tokio::test]
