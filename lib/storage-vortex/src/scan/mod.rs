@@ -219,14 +219,8 @@ impl VortexQuadScanExec {
         let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         FirstPoll {
             view: self.view.clone(),
-            graph_keep: self.resolved.graph_keep.clone(),
+            resolved: Arc::clone(&self.resolved),
             dynamic_filters: self.dynamic_filters.clone(),
-            columns: self
-                .resolved
-                .outputs
-                .iter()
-                .map(|output| (output.name.clone(), output.column))
-                .collect(),
             // The rows the residual checks drop are unknown before the read: then the
             // partitions stop after `fetch` rows instead.
             window: self.fetch.filter(|_| self.resolved.equalities.is_empty()),
@@ -413,9 +407,9 @@ impl ExecutionPlan for VortexQuadScanExec {
                     timed(chunks, vortex_wait).right_stream()
                 }
             };
-            let residual_filters = prepared.residual_filters.clone();
+            let residual = prepared.residual.clone();
             Ok::<_, DataFusionError>(chunks.map(move |chunk| {
-                chunk_batches.batch(chunk.map_err(vortex_error)?, &residual_filters)
+                chunk_batches.batch(chunk.map_err(vortex_error)?, residual.as_ref())
             }))
         })
         .try_flatten()

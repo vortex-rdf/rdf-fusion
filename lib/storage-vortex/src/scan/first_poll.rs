@@ -1,12 +1,12 @@
 //! The first poll of a scan: it narrows the view once, for all partitions, and cuts it.
 
 use super::vortex_error;
-use crate::dynamic_filters::{hash_lookup_filters, keeps_from_dynamic_filters};
+use crate::dynamic_filters::read_dynamic_filters;
+use crate::pattern::ResolvedPattern;
 use datafusion::common::Result as DFResult;
 use datafusion::common::instant::Instant;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{Count, Time};
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use vortex_rdf_core::{Keep, QuadColumn, TermCode, VortexRdfStore};
@@ -25,10 +25,8 @@ pub(super) const WINDOW_APPLIED: &str = "window_applied";
 /// What the first poll of a scan needs to narrow and cut its view for all partitions.
 pub(super) struct FirstPoll {
     pub(super) view: VortexRdfStore,
-    pub(super) graph_keep: Option<Keep>,
+    pub(super) resolved: Arc<ResolvedPattern>,
     pub(super) dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// The quad column of each output field, by name.
-    pub(super) columns: HashMap<String, QuadColumn>,
     /// The rows to take from the start of the view, if any.
     pub(super) window: Option<usize>,
     pub(super) partitions: NonZeroUsize,
@@ -42,21 +40,27 @@ pub(super) struct FirstPoll {
     pub(super) code_bounds: [Option<(TermCode, TermCode)>; 4],
 }
 
-/// Shared result of the first poll: the narrowed partitions and any residual batch filters.
+/// Shared result of the first poll: the narrowed partitions and the residual batch filter.
 pub(super) struct PreparedScan {
     pub(super) parts: Arc<[VortexRdfStore]>,
-    pub(super) residual_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// The parts of the dynamic filters that hold a `hash_lookup`, evaluated per batch.
+    pub(super) residual: Option<Arc<dyn PhysicalExpr>>,
 }
 
 impl FirstPoll {
-    /// The view, narrowed and cut into at most `partitions` pieces, together with any residual
-    /// `hash_lookup` filters to evaluate per batch.
+    /// The view, narrowed and cut into at most `partitions` pieces, together with the residual
+    /// `hash_lookup` filter to evaluate per batch.
     pub(super) async fn run(self) -> DFResult<Arc<PreparedScan>> {
+        let pushed = read_dynamic_filters(&self.dynamic_filters, &self.resolved.outputs)?;
         // In column order, the graph's last: a keep on the subject, which a store sorted by
         // subject locates without a read, narrows first.
-        let mut keeps = keeps_from_dynamic_filters(&self.dynamic_filters, &self.columns)?;
-        keeps.extend(self.graph_keep.clone().map(|keep| (QuadColumn::G, keep)));
-        let residual_filters = hash_lookup_filters(&self.dynamic_filters)?;
+        let mut keeps = pushed.keeps;
+        keeps.extend(
+            self.resolved
+                .graph_keep
+                .clone()
+                .map(|keep| (QuadColumn::G, keep)),
+        );
 
         // A range that covers all the codes of its column admits every row: reading the column
         // to apply it would prune nothing. Skipping a keep is always safe, as keeps only prune.
@@ -94,7 +98,7 @@ impl FirstPoll {
             waited(&self.vortex_wait, self.view.keep_many(&keeps)).await?
         };
         // Only window the view when no per-batch residual check can drop rows before `fetch`.
-        if residual_filters.is_empty()
+        if pushed.residual.is_none()
             && let Some(limit) = self.window
         {
             self.window_applied.add(1);
@@ -103,7 +107,7 @@ impl FirstPoll {
         let parts = waited(&self.vortex_wait, view.partitions(self.partitions)).await?;
         Ok(Arc::new(PreparedScan {
             parts: parts.into(),
-            residual_filters,
+            residual: pushed.residual,
         }))
     }
 }

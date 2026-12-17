@@ -8,9 +8,9 @@ use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result as DFResult;
-use datafusion::common::cast::as_boolean_array;
 use datafusion::common::instant::Instant;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::metrics::{Count, Time};
 use futures::{Stream, StreamExt};
 use std::sync::Arc;
@@ -62,11 +62,11 @@ impl ChunkBatches {
         }
     }
 
-    /// The batch of `chunk`, which holds one buffer per read column, filtered by `residual_filters`.
+    /// The batch of `chunk`, which holds one buffer per read column, filtered by `residual`.
     pub(super) fn batch(
         &self,
         chunk: Vec<Buffer<TermCode>>,
-        residual_filters: &[Arc<dyn PhysicalExpr>],
+        residual: Option<&Arc<dyn PhysicalExpr>>,
     ) -> DFResult<RecordBatch> {
         let rows = chunk.first().map_or(0, Buffer::len);
         self.rows_read.add(rows);
@@ -97,24 +97,11 @@ impl ChunkBatches {
         if let Some(mask) = mask {
             batch = filter_record_batch(&batch, &BooleanArray::new(mask, None))?;
         }
-        filter_batch(batch, residual_filters)
-    }
-}
-
-/// Evaluates `filters` on `batch` in order, returning only rows for which every filter is true.
-fn filter_batch(
-    mut batch: RecordBatch,
-    filters: &[Arc<dyn PhysicalExpr>],
-) -> DFResult<RecordBatch> {
-    for filter in filters {
-        if batch.num_rows() == 0 {
-            break;
+        match residual {
+            Some(residual) => batch_filter(&batch, residual),
+            None => Ok(batch),
         }
-        let mask = filter.evaluate(&batch)?.into_array(batch.num_rows())?;
-        let mask = as_boolean_array(&mask)?;
-        batch = filter_record_batch(&batch, mask)?;
     }
-    Ok(batch)
 }
 
 /// `chunks`, adding to `wait` the time from asking for each chunk until it is there.
