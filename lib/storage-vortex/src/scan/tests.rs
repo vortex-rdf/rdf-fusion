@@ -395,29 +395,34 @@ async fn rows_dropped_from_the_view_make_the_count_a_bound() {
 
 #[tokio::test]
 async fn explain_shows_the_access_path_and_the_pushdowns() {
-    let fixture = Fixture::new(FixtureStore::Resident).await;
-    let plan = fixture.scan(&default_graph(A, "?p", "?o"), None).await;
-    let line = displayable(plan.as_ref()).one_line().to_string();
-    assert!(line.starts_with("VortexQuadScanExec: "), "{line}");
-    assert!(line.contains("served=base"), "{line}");
+    for kind in FIXTURE_STORES {
+        let fixture = Fixture::new(kind).await;
+        let plan = fixture.scan(&default_graph(A, "?p", "?o"), None).await;
+        let line = displayable(plan.as_ref()).one_line().to_string();
+        assert!(line.starts_with("VortexQuadScanExec: "), "{kind:?}: {line}");
+        assert!(line.contains("served=base"), "{kind:?}: {line}");
 
-    let plan = partitioned(&plan, 4)
-        .with_fetch(Some(10))
-        .expect("the scan takes a fetch");
-    let predicate: Arc<dyn PhysicalExpr> = Arc::new(Column::new("p", 0));
-    let plan = pushed(&plan, vec![dynamic(vec![predicate], lit(true))]);
-    let line = displayable(plan.as_ref()).one_line().to_string();
-    for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
-        assert!(line.contains(expected), "{expected}: {line}");
-    }
-    assert!(!line.contains("dictionary_id"), "{line}");
-    assert!(plan.properties().output_ordering().is_none());
+        let plan = partitioned(&plan, 4)
+            .with_fetch(Some(10))
+            .expect("the scan takes a fetch");
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(Column::new("p", 0));
+        let plan = pushed(&plan, vec![dynamic(vec![predicate], lit(true))]);
+        let line = displayable(plan.as_ref()).one_line().to_string();
+        for expected in ["partitions=4", "fetch=10", "dynamic_filters=1"] {
+            assert!(line.contains(expected), "{kind:?}: {expected}: {line}");
+        }
+        assert!(!line.contains("dictionary_id"), "{kind:?}: {line}");
+        assert!(plan.properties().output_ordering().is_none(), "{kind:?}");
 
-    // Only the verbose form names the generation and the dictionary.
-    let verbose = displayable(plan.as_ref()).indent(true).to_string();
-    let id = fixture.dictionary.dictionary_id();
-    for expected in ["generation=".to_owned(), format!("dictionary_id={id}")] {
-        assert!(verbose.contains(&expected), "{expected}: {verbose}");
+        // Only the verbose form names the generation and the dictionary.
+        let verbose = displayable(plan.as_ref()).indent(true).to_string();
+        let id = fixture.dictionary.dictionary_id();
+        for expected in ["generation=".to_owned(), format!("dictionary_id={id}")] {
+            assert!(
+                verbose.contains(&expected),
+                "{kind:?}: {expected}: {verbose}"
+            );
+        }
     }
 }
 
