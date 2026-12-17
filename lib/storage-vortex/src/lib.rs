@@ -40,7 +40,6 @@
 //! [`VortexQuadStorage::with_min_rows_per_partition`] to change the rows per partition; the CLI
 //! reads the environment variable `RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION` (a positive integer).
 
-mod convert;
 mod dictionary;
 mod dynamic_filters;
 mod error;
