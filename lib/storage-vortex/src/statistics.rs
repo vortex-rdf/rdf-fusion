@@ -110,6 +110,8 @@ mod tests {
             selection: SelectionKind::All,
             served_component: None,
             pending_filter: false,
+            tombstones: 0,
+            tail_rows: 0,
             file_backed: false,
             generation: 0,
         }
