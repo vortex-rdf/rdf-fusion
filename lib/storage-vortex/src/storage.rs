@@ -11,11 +11,10 @@ use rdf_fusion_encoding::object_id::{ObjectIdDictionary, ObjectIdEncoding};
 use rdf_fusion_extensions::storage::{
     QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
 };
-use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
-use vortex_rdf_core::{LayoutStrategy, VortexRdfStore};
+use vortex_rdf_core::VortexRdfStore;
 
 /// How [`VortexQuadStorage::open`] reads a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,17 +27,9 @@ pub enum VortexOpenMode {
 }
 
 /// A read-only quad storage over a vortex-rdf Dictionary store.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct VortexQuadStorage {
     snapshot: Arc<VortexQuadStorageSnapshot>,
-}
-
-impl Debug for VortexQuadStorage {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VortexQuadStorage")
-            .field("snapshot", &self.snapshot)
-            .finish()
-    }
 }
 
 impl VortexQuadStorage {
@@ -58,15 +49,12 @@ impl VortexQuadStorage {
         Self::from_store(store).await
     }
 
-    /// Wraps `store`, which must have the Dictionary layout and a dictionary.
+    /// Wraps `store`, which must have the Dictionary layout.
     pub async fn from_store(store: VortexRdfStore) -> Result<Self, VortexStorageError> {
-        let layout = store.layout();
-        if layout != LayoutStrategy::Dictionary {
-            return Err(VortexStorageError::UnsupportedLayout(layout));
-        }
+        // vortex-rdf serves a dictionary for every Dictionary-layout store, and only for those.
         let reader = store
             .dict_reader()
-            .ok_or(VortexStorageError::MissingDictionary)?;
+            .ok_or_else(|| VortexStorageError::UnsupportedLayout(store.layout()))?;
         let dictionary = Arc::new(VortexObjectIdDictionary::new(reader).await?);
         let encoding = QuadStorageEncoding::ObjectId(Arc::new(ObjectIdEncoding::new(
             Arc::clone(&dictionary) as Arc<dyn ObjectIdDictionary>,
@@ -141,7 +129,7 @@ mod tests {
     use oxrdfio::{RdfFormat, RdfParser};
     use rdf_fusion_common::{ActiveGraph, BlankNodeMatchingMode};
     use rdf_fusion_encoding::object_id::ObjectIdDataType;
-    use vortex_rdf_core::{RawQuad, VortexRdfError};
+    use vortex_rdf_core::{LayoutStrategy, RawQuad, VortexRdfError};
 
     fn raw_quads(nquads: &str) -> Vec<Result<RawQuad, VortexRdfError>> {
         RdfParser::from_format(RdfFormat::NQuads)
