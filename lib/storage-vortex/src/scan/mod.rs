@@ -40,7 +40,7 @@ use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
-use vortex_rdf_core::{TermCode, ViewStatistics, VortexRdfError, VortexRdfStore};
+use vortex_rdf_core::{ViewStatistics, VortexRdfError, VortexRdfStore};
 
 /// The metric counting the rows read from vortex-rdf, before the residual equality checks.
 const ROWS_READ: &str = "rows_read";
@@ -88,9 +88,6 @@ pub struct VortexQuadScanExec {
     /// The view the pattern's constants matched.
     view: VortexRdfStore,
     resolved: Arc<ResolvedPattern>,
-    /// The code of the default graph, which is NULL in the graph column. `None` when no matched
-    /// row can lie in the default graph (e.g., `GRAPH ?g`), so the graph ids get no null mask.
-    default_graph: Option<TermCode>,
     schema: SchemaRef,
     options: ScanOptions,
     /// The id of the dictionary that the scan's ids are codes of.
@@ -117,7 +114,6 @@ impl VortexQuadScanExec {
         view: VortexRdfStore,
         resolved: ResolvedPattern,
         schema: SchemaRef,
-        default_graph: Option<TermCode>,
         dictionary_id: u64,
         options: ScanOptions,
     ) -> Result<Self, VortexStorageError> {
@@ -136,14 +132,10 @@ impl VortexQuadScanExec {
             options.min_rows_per_partition,
         );
         let properties = plan_properties(&schema, partitions);
-        // Without a default-graph row there is nothing to make NULL, so no mask is built.
-        let default_graph =
-            default_graph.filter(|&code| resolved.may_match_default_graph(code));
         Ok(Self {
             pattern,
             view,
             resolved: Arc::new(resolved),
-            default_graph,
             schema,
             options,
             dictionary_id,
@@ -241,7 +233,6 @@ impl Debug for VortexQuadScanExec {
         f.debug_struct("VortexQuadScanExec")
             .field("pattern", &self.pattern)
             .field("resolved", &self.resolved)
-            .field("default_graph", &self.default_graph)
             .field("options", &self.options)
             .field("view_statistics", &self.view_statistics)
             .field("fetch", &self.fetch)
@@ -374,7 +365,6 @@ impl ExecutionPlan for VortexQuadScanExec {
             Arc::clone(&self.schema),
             &self.resolved,
             &read_columns,
-            self.default_graph,
             MetricBuilder::new(&self.metrics).counter(ROWS_READ, partition),
             baseline.elapsed_compute().clone(),
         );

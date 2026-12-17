@@ -20,11 +20,11 @@ use vortex_rdf_core::{CodeChunkStream, QuadColumn, TermCode};
 /// Turns the code chunks of a scan's read columns into batches of its schema.
 pub(super) struct ChunkBatches {
     schema: SchemaRef,
-    /// Per output column: its position among the read columns, and whether it is the graph.
-    outputs: Vec<(usize, bool)>,
+    /// Per output column: its position among the read columns, and the code that is NULL in it
+    /// (the default graph's, in the graph column).
+    outputs: Vec<(usize, Option<TermCode>)>,
     /// The residual equalities, as pairs of positions among the read columns.
     equalities: Vec<(usize, usize)>,
-    default_graph: Option<TermCode>,
     rows_read: Count,
     elapsed_compute: Time,
 }
@@ -34,7 +34,6 @@ impl ChunkBatches {
         schema: SchemaRef,
         resolved: &ResolvedPattern,
         read_columns: &[QuadColumn],
-        default_graph: Option<TermCode>,
         rows_read: Count,
         elapsed_compute: Time,
     ) -> Self {
@@ -49,14 +48,18 @@ impl ChunkBatches {
             outputs: resolved
                 .outputs
                 .iter()
-                .map(|output| (position(output.column), output.column == QuadColumn::G))
+                .map(|output| {
+                    let null = resolved
+                        .default_graph
+                        .filter(|_| output.column == QuadColumn::G);
+                    (position(output.column), null)
+                })
                 .collect(),
             equalities: resolved
                 .equalities
                 .iter()
                 .map(|&(left, right)| (position(left), position(right)))
                 .collect(),
-            default_graph,
             rows_read,
             elapsed_compute,
         }
@@ -77,14 +80,8 @@ impl ChunkBatches {
         let columns = self
             .outputs
             .iter()
-            .map(|&(position, is_graph)| {
-                let codes = chunk[position].clone();
-                let ids = if is_graph {
-                    graph_codes_to_ids(codes, self.default_graph)
-                } else {
-                    codes_to_ids(codes)
-                };
-                Arc::new(ids) as ArrayRef
+            .map(|&(position, null)| {
+                Arc::new(codes_to_ids(chunk[position].clone(), null)) as ArrayRef
             })
             .collect();
         // The row count is needed when no column is emitted (e.g., for `COUNT(*)`).
@@ -121,24 +118,16 @@ pub(super) fn timed(
     })
 }
 
-/// Reinterprets the `u64` codes as `Int64` ids without copying the values.
-fn codes_to_ids(codes: Buffer<TermCode>) -> Int64Array {
-    let bytes = codes.into_arrow_scalar_buffer().into_inner();
-    Int64Array::new(ScalarBuffer::from(bytes), None)
-}
-
-/// Like [`codes_to_ids`], but the `default_graph` code (if any) becomes NULL.
-fn graph_codes_to_ids(
-    codes: Buffer<TermCode>,
-    default_graph: Option<TermCode>,
-) -> Int64Array {
-    let nulls = default_graph.map(|default| {
+/// Reinterprets the `u64` codes as `Int64` ids without copying the values; the `null` code, if
+/// any, becomes NULL.
+fn codes_to_ids(codes: Buffer<TermCode>, null: Option<TermCode>) -> Int64Array {
+    let nulls = null.map(|null| {
         NullBuffer::new(BooleanBuffer::collect_bool(codes.len(), |i| {
-            codes[i] != default
+            codes[i] != null
         }))
     });
-    let ids = codes_to_ids(codes);
-    Int64Array::new(ids.values().clone(), nulls)
+    let bytes = codes.into_arrow_scalar_buffer().into_inner();
+    Int64Array::new(ScalarBuffer::from(bytes), nulls)
 }
 
 /// True exactly where every `(a, b)` pair of columns holds equal codes; `None` without pairs.
@@ -168,15 +157,15 @@ mod tests {
     fn codes_to_ids_reuses_the_code_buffer() {
         let codes: Buffer<u64> = buffer![0u64, 1, 2, 4_294_967_295];
         let ptr = codes.as_ptr() as usize;
-        let ids = codes_to_ids(codes);
+        let ids = codes_to_ids(codes, None);
         assert_eq!(ids.values().as_ptr() as usize, ptr);
         assert_eq!(ids.values().as_ref(), &[0i64, 1, 2, 4_294_967_295]);
         assert_eq!(ids.null_count(), 0);
-        assert_eq!(codes_to_ids(Buffer::<u64>::empty()).len(), 0);
+        assert_eq!(codes_to_ids(Buffer::<u64>::empty(), None).len(), 0);
     }
     #[test]
     fn default_graph_codes_become_null() {
-        let ids = graph_codes_to_ids(buffer![0u64, 5, 0, 7], Some(0));
+        let ids = codes_to_ids(buffer![0u64, 5, 0, 7], Some(0));
         assert_eq!(
             ids.iter().collect::<Vec<_>>(),
             vec![None, Some(5), None, Some(7)]
@@ -184,7 +173,7 @@ mod tests {
     }
     #[test]
     fn without_a_default_graph_code_zero_stays() {
-        let ids = graph_codes_to_ids(buffer![0u64, 5], None);
+        let ids = codes_to_ids(buffer![0u64, 5], None);
         assert_eq!(ids.iter().collect::<Vec<_>>(), vec![Some(0), Some(5)]);
     }
     #[test]

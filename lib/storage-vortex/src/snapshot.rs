@@ -2,7 +2,7 @@
 
 use crate::VortexObjectIdDictionary;
 use crate::error::VortexStorageError;
-use crate::pattern::{Resolution, resolve_pattern};
+use crate::pattern::resolve_pattern;
 use crate::scan::{ScanOptions, VortexQuadScanExec};
 use crate::statistics::MIN_ROWS_PER_PARTITION;
 use async_trait::async_trait;
@@ -119,13 +119,11 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
                     .map_err(DataFusionError::from)?,
             ),
         };
-        let resolved =
-            match resolve_pattern(pattern, projection.as_deref(), &self.dictionary)
-                .await?
-            {
-                Resolution::Empty => return Ok(Arc::new(EmptyExec::new(schema))),
-                Resolution::Resolved(resolved) => resolved,
-            };
+        let Some(resolved) =
+            resolve_pattern(pattern, projection.as_deref(), &self.dictionary).await?
+        else {
+            return Ok(Arc::new(EmptyExec::new(schema)));
+        };
         let view = self
             .store
             .match_pattern(
@@ -141,7 +139,6 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
             view,
             resolved,
             schema,
-            self.dictionary.default_graph_code(),
             self.dictionary.dictionary_id(),
             ScanOptions {
                 batch_size: session_state.config().batch_size(),
