@@ -10,7 +10,6 @@ use crate::dynamic_filters::contains_dynamic_filter;
 use crate::pattern::ResolvedPattern;
 use crate::statistics::{partition_count, partition_share, scan_statistics};
 use batches::{ChunkBatches, timed};
-use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result as DFResult, Statistics, internal_err};
@@ -25,6 +24,7 @@ use datafusion::physical_plan::execution_plan::{
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
+use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
 };
@@ -33,16 +33,12 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     SendableRecordBatchStream, StatisticsArgs,
 };
-use first_poll::{
-    FirstPoll, KEEP_RANGE_CODES, KEEP_SET_CODES, KEEPS_APPLIED, KEEPS_SKIPPED,
-    PreparedScan, WINDOW_APPLIED,
-};
-use futures::{Stream, StreamExt, TryStreamExt};
+use first_poll::{FirstPoll, FirstPollMetrics, PreparedScan};
+use futures::{StreamExt, TryStreamExt};
 use rdf_fusion_common::QuadPattern;
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::task::Poll;
 use tokio::sync::OnceCell;
 use vortex_rdf_core::{TermCode, ViewStatistics, VortexRdfError, VortexRdfStore};
 
@@ -108,7 +104,7 @@ pub struct VortexQuadScanExec {
     /// The dynamic filters pushed into the scan, read at the first poll.
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     /// The view's partitions and residual batch filters, prepared by the first poll of any partition.
-    first_poll: Arc<OnceCell<Arc<PreparedScan>>>,
+    first_poll: Arc<OnceCell<PreparedScan>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -216,22 +212,14 @@ impl VortexQuadScanExec {
 
     /// What the first poll needs, with the metrics of `partition`, which runs it if it is first.
     fn prepare_first_poll(&self, partition: usize, vortex_wait: Time) -> FirstPoll {
-        let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         FirstPoll {
             view: self.view.clone(),
             resolved: Arc::clone(&self.resolved),
             dynamic_filters: self.dynamic_filters.clone(),
-            // The rows the residual checks drop are unknown before the read: then the
-            // partitions stop after `fetch` rows instead.
-            window: self.fetch.filter(|_| self.resolved.equalities.is_empty()),
+            fetch: self.fetch,
             partitions: NonZeroUsize::new(self.partitions).unwrap_or(NonZeroUsize::MIN),
-            keeps_applied: counter(KEEPS_APPLIED),
-            keep_set_codes: counter(KEEP_SET_CODES),
-            keep_range_codes: counter(KEEP_RANGE_CODES),
-            keeps_skipped: counter(KEEPS_SKIPPED),
-            window_applied: counter(WINDOW_APPLIED),
-            vortex_wait,
             code_bounds: self.view_statistics.code_bounds,
+            metrics: FirstPollMetrics::new(&self.metrics, partition, vortex_wait),
         }
     }
 }
@@ -380,7 +368,7 @@ impl ExecutionPlan for VortexQuadScanExec {
             MetricBuilder::new(&self.metrics).subset_time(VORTEX_WAIT, partition);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let first_poll = self.prepare_first_poll(partition, vortex_wait.clone());
-        let shared_parts = Arc::clone(&self.first_poll);
+        let shared = Arc::clone(&self.first_poll);
         let read_columns = self.resolved.read_columns();
         let chunk_batches = ChunkBatches::new(
             Arc::clone(&self.schema),
@@ -394,7 +382,7 @@ impl ExecutionPlan for VortexQuadScanExec {
 
         // Nothing is read before the first poll, which every partition waits for.
         let batches = futures::stream::once(async move {
-            let prepared = shared_parts
+            let prepared = shared
                 .get_or_try_init(|| Box::pin(first_poll.run()))
                 .await?;
             let chunks = match prepared.parts.get(partition) {
@@ -414,13 +402,10 @@ impl ExecutionPlan for VortexQuadScanExec {
         })
         .try_flatten()
         .try_filter(|batch| futures::future::ready(batch.num_rows() > 0));
-        let mut batches = Box::pin(limited(batches, self.fetch));
-        let batches = futures::stream::poll_fn(move |cx| {
-            baseline.record_poll(batches.poll_next_unpin(cx))
-        });
-
-        let stream = RecordBatchStreamAdapter::new(Arc::clone(&self.schema), batches);
-        Ok(make_cooperative(Box::pin(stream)))
+        let batches = RecordBatchStreamAdapter::new(Arc::clone(&self.schema), batches);
+        // With a `fetch`, the partition ends once it has emitted `fetch` rows.
+        let limited = LimitStream::new(Box::pin(batches), 0, self.fetch, baseline);
+        Ok(make_cooperative(Box::pin(limited)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -476,29 +461,6 @@ impl ExecutionPlan for VortexQuadScanExec {
     ) -> DFResult<Arc<Statistics>> {
         self.statistics_of(args.partition())
     }
-}
-
-/// `batches`, ending once `fetch` rows have been emitted (the last batch sliced to fit).
-fn limited(
-    batches: impl Stream<Item = DFResult<RecordBatch>> + Send + 'static,
-    fetch: Option<usize>,
-) -> impl Stream<Item = DFResult<RecordBatch>> + Send + 'static {
-    let mut remaining = fetch.unwrap_or(usize::MAX);
-    let mut batches = Box::pin(batches);
-    futures::stream::poll_fn(move |cx| {
-        if remaining == 0 {
-            return Poll::Ready(None);
-        }
-        batches.poll_next_unpin(cx).map_ok(|batch| {
-            let batch = if batch.num_rows() > remaining {
-                batch.slice(0, remaining)
-            } else {
-                batch
-            };
-            remaining -= batch.num_rows();
-            batch
-        })
-    })
 }
 
 fn vortex_error(error: VortexRdfError) -> DataFusionError {
