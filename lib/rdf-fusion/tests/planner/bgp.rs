@@ -172,7 +172,8 @@ async fn test_bgp_planner_filter_pushdown_with_object_id() {
     assert_plan_snapshot!(physical, @"
     DecodeObjectIdsExec: projections=[decode(city) as city]
       HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0]
-        ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://schema.org/City>], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city], file_type=parquet, predicate=subject@1 = 0, pruning_predicate=subject_null_count@2 != row_count@3 AND subject_min@0 <= 0 AND 0 <= subject_max@1, required_guarantees=[subject in (0)]
+        FilterExec: city@0 = 0
+          ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://schema.org/City>], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city], file_type=parquet
         ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/population> ?pop], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
     ");
 }

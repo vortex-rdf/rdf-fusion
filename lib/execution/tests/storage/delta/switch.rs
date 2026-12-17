@@ -82,7 +82,7 @@ async fn test_switch_with_changeset_returns_same_solutions() {
     assert_snapshot!(run.transcript(), @"
     solutions: 4 (matches baseline)
     joins:
-      HashJoinExec (CollectLeft, on=[author])
+      HashJoinExec (Partitioned, on=[author])
     scans:
       [ex:pub3 ex:authoredBy ?author] (no dynamic filter) -> none
       [?author ex:name ?name] (no dynamic filter) -> none

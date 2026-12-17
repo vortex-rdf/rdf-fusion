@@ -1,5 +1,6 @@
 ---
 source: bench/tests/plans/bsbm_explore.rs
+assertion_line: 42
 expression: "&string"
 ---
 DecodeObjectIdsExec: projections=[decode(product) as product, label]

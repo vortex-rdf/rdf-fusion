@@ -291,12 +291,21 @@ impl<'a> ParquetQuadScanBuilder<'a> {
             .quad_table_switch
             .clone()
             .filter(|_| full_filter_is_pushable);
-        let scan = Arc::new(ParquetQuadScanExec::try_new(
+        let vortex_plan_parity = true;
+        let mut scan = Arc::new(ParquetQuadScanExec::try_new(
             pattern.clone(),
             data_source,
             planning_metrics,
             quad_table_switch,
+            vortex_plan_parity,
         )?);
+        // The Vortex storage splits its scans when they are created.
+        if let Some(split) = scan.repartitioned_by_rows(
+            self.session_state.config().target_partitions(),
+            self.session_state.config_options(),
+        )? {
+            scan = split;
+        }
 
         if full_filter_is_pushable {
             Ok(scan)
