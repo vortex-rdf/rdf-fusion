@@ -23,6 +23,7 @@ use datafusion::physical_plan::{
 use rdf_fusion_common::{
     ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
 };
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use vortex_rdf_core::{IndexType, QuadColumn};
 
@@ -119,6 +120,7 @@ fn partitioned(
     plan: &Arc<dyn ExecutionPlan>,
     partitions: usize,
 ) -> Arc<dyn ExecutionPlan> {
+    let partitions = NonZeroUsize::new(partitions).expect("at least one partition");
     Arc::new(scan_of(plan).with_partitions(partitions))
 }
 
@@ -680,7 +682,7 @@ async fn a_subject_keep_reads_the_planned_index_view_in_its_order() {
         .await;
     let scan = scan_of(&plan);
     assert_eq!(scan.served_component(), Some("index:posg"));
-    assert_eq!(scan.partitions, 1);
+    assert_eq!(scan.partitions.get(), 1);
     // The base sorts `s103` before `s25`; the index sorts their objects `o3` after `o25`.
     let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
     let mut codes = Vec::new();

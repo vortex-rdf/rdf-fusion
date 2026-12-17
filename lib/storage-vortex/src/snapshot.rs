@@ -26,6 +26,9 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 use vortex_rdf_core::{QuadColumn, VortexRdfStore};
 
+/// The rows of each chunk of the graph column that the named graphs are read from.
+const GRAPH_CHUNK_ROWS: usize = 65_536;
+
 /// A snapshot of a [`VortexQuadStorage`](crate::VortexQuadStorage): the (immutable) store itself.
 #[derive(Clone)]
 pub struct VortexQuadStorageSnapshot {
@@ -57,8 +60,7 @@ impl VortexQuadStorageSnapshot {
             dictionary,
             encoding,
             named_graphs: Arc::new(OnceCell::new()),
-            min_rows_per_partition: NonZeroUsize::new(MIN_ROWS_PER_PARTITION)
-                .unwrap_or(NonZeroUsize::MIN),
+            min_rows_per_partition: MIN_ROWS_PER_PARTITION,
         }
     }
 
@@ -84,7 +86,7 @@ impl VortexQuadStorageSnapshot {
     async fn compute_named_graphs(&self) -> Result<ArrayRef, VortexStorageError> {
         let default_graph = self.dictionary.default_graph_code();
         let mut codes = BTreeSet::new();
-        let mut chunks = self.store.code_chunks(&[QuadColumn::G], 65_536)?;
+        let mut chunks = self.store.code_chunks(&[QuadColumn::G], GRAPH_CHUNK_ROWS)?;
         while let Some(chunk) = chunks.next().await {
             for column in chunk? {
                 codes.extend(

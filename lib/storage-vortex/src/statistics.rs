@@ -8,7 +8,8 @@ use std::num::NonZeroUsize;
 use vortex_rdf_core::{QuadColumn, TermCode, ViewStatistics};
 
 /// The fewest rows worth a partition of their own.
-pub(crate) const MIN_ROWS_PER_PARTITION: usize = 65_536;
+pub(crate) const MIN_ROWS_PER_PARTITION: NonZeroUsize =
+    NonZeroUsize::new(65_536).unwrap();
 
 /// The partitions of a scan of at most `rows` rows: one per `min_rows_per_partition` rows, at
 /// most `target_partitions` and at least one.
@@ -16,19 +17,21 @@ pub(crate) fn partition_count(
     target_partitions: usize,
     rows: usize,
     min_rows_per_partition: NonZeroUsize,
-) -> usize {
-    target_partitions
-        .min(rows.div_ceil(min_rows_per_partition.get()))
-        .max(1)
+) -> NonZeroUsize {
+    NonZeroUsize::new(target_partitions.min(rows.div_ceil(min_rows_per_partition.get())))
+        .unwrap_or(NonZeroUsize::MIN)
 }
 
 /// The statistics of one of `partitions` partitions of a scan with `statistics`: the row count
 /// and byte size divided (rounded up), still inexact. `Exact(0)` stays `Exact(0)`.
-pub(crate) fn partition_share(statistics: &Statistics, partitions: usize) -> Statistics {
+pub(crate) fn partition_share(
+    statistics: &Statistics,
+    partitions: NonZeroUsize,
+) -> Statistics {
     let share = |value: Precision<usize>| match value {
         Precision::Exact(0) => Precision::Exact(0),
         Precision::Exact(value) | Precision::Inexact(value) => {
-            Precision::Inexact(value.div_ceil(partitions.max(1)))
+            Precision::Inexact(value.div_ceil(partitions.get()))
         }
         Precision::Absent => Precision::Absent,
     };

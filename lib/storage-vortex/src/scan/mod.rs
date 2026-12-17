@@ -42,7 +42,8 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 use vortex_rdf_core::{ViewStatistics, VortexRdfError, VortexRdfStore};
 
-/// The metric counting the rows read from vortex-rdf, before the residual equality checks.
+/// The metric counting the rows read from vortex-rdf, before the per-batch checks (repeated
+/// variables and `hash_lookup`).
 const ROWS_READ: &str = "rows_read";
 /// The metric timing the waits for vortex-rdf: the first poll's keeps, window and partitions,
 /// and every code chunk.
@@ -51,7 +52,7 @@ const VORTEX_WAIT: &str = "vortex_wait";
 /// How a scan reads its view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScanOptions {
-    /// The most rows of one batch.
+    /// The most rows of one batch: DataFusion's `batch_size`, which is never zero.
     pub batch_size: usize,
     /// The partitions to aim for (see [`partition_count`]).
     pub target_partitions: usize,
@@ -68,7 +69,8 @@ pub(crate) struct ScanOptions {
 ///   serves, vortex-rdf keeps the rows through the index, in its order, by the cheapest of a
 ///   search of the index's run, the kept subjects located in the subject-sorted base, or a pass
 ///   over the run;
-/// - with a `fetch` and no residual equalities, it takes the view's first `fetch` rows;
+/// - with a `fetch`, it takes the view's first `fetch` rows, unless a repeated variable or a
+///   `hash_lookup` is checked per batch;
 /// - it cuts the view into contiguous partitions, in the view's order.
 ///
 /// Each partition then streams the code columns it needs, in batches of `batch_size` rows:
@@ -96,11 +98,12 @@ pub struct VortexQuadScanExec {
     view_statistics: ViewStatistics,
     /// The most rows the scan's consumer needs (a pushed-down `LIMIT`).
     fetch: Option<usize>,
-    /// The number of partitions, at least one.
-    partitions: usize,
+    /// The number of partitions.
+    partitions: NonZeroUsize,
     /// The dynamic filters pushed into the scan, read at the first poll.
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// The view's partitions and residual batch filters, prepared by the first poll of any partition.
+    /// The view's partitions and residual batch filter, prepared by the first poll of any
+    /// partition.
     first_poll: Arc<OnceCell<PreparedScan>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -154,9 +157,8 @@ impl VortexQuadScanExec {
         self.view_statistics.served_component
     }
 
-    /// The scan in `partitions` partitions (at least one), not yet polled.
-    pub(crate) fn with_partitions(&self, partitions: usize) -> Self {
-        let partitions = partitions.max(1);
+    /// The scan in `partitions` partitions, not yet polled.
+    pub(crate) fn with_partitions(&self, partitions: NonZeroUsize) -> Self {
         Self {
             partitions,
             properties: Arc::new(plan_properties(&self.schema, partitions)),
@@ -184,7 +186,7 @@ impl VortexQuadScanExec {
         .with_fetch(self.fetch, 0, 1)?;
         match partition {
             None => Ok(Arc::new(statistics)),
-            Some(partition) if partition < self.partitions => {
+            Some(partition) if partition < self.partitions.get() => {
                 Ok(Arc::new(partition_share(&statistics, self.partitions)))
             }
             Some(partition) => internal_err!(
@@ -209,7 +211,7 @@ impl VortexQuadScanExec {
             resolved: Arc::clone(&self.resolved),
             dynamic_filters: self.dynamic_filters.clone(),
             fetch: self.fetch,
-            partitions: NonZeroUsize::new(self.partitions).unwrap_or(NonZeroUsize::MIN),
+            partitions: self.partitions,
             code_bounds: self.view_statistics.code_bounds,
             metrics: FirstPollMetrics::new(&self.metrics, partition, vortex_wait),
         }
@@ -217,10 +219,10 @@ impl VortexQuadScanExec {
 }
 
 /// The properties of a scan of `schema` in `partitions` partitions.
-fn plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
+fn plan_properties(schema: &SchemaRef, partitions: NonZeroUsize) -> PlanProperties {
     PlanProperties::new(
         EquivalenceProperties::new(Arc::clone(schema)),
-        Partitioning::UnknownPartitioning(partitions),
+        Partitioning::UnknownPartitioning(partitions.get()),
         EmissionType::Incremental,
         Boundedness::Bounded,
     )
@@ -349,7 +351,7 @@ impl ExecutionPlan for VortexQuadScanExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition >= self.partitions {
+        if partition >= self.partitions.get() {
             return internal_err!(
                 "VortexQuadScanExec has {} partitions, but partition {partition} was executed",
                 self.partitions
@@ -368,7 +370,7 @@ impl ExecutionPlan for VortexQuadScanExec {
             MetricBuilder::new(&self.metrics).counter(ROWS_READ, partition),
             baseline.elapsed_compute().clone(),
         );
-        let batch_size = self.options.batch_size.max(1);
+        let batch_size = self.options.batch_size;
 
         // Nothing is read before the first poll, which every partition waits for.
         let batches = futures::stream::once(async move {
