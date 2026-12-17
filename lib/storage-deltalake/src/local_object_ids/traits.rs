@@ -1,9 +1,9 @@
-use crate::local_object_ids::LocalDictionaryTerm;
 use crate::local_object_ids::error::LocalObjectIdError;
 use async_trait::async_trait;
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
-use rdf_fusion_encoding::plain_term::{PlainTermArray, PlainTermScalar};
-use std::collections::HashMap;
+use datafusion::arrow::array::{ArrayRef, Int64Array, Int64Builder, RecordBatch};
+use rdf_fusion_encoding::plain_term::{
+    PlainTermArray, PlainTermArrayElementBuilder, PlainTermScalar,
+};
 use std::sync::Arc;
 
 #[async_trait]
@@ -59,5 +59,20 @@ pub trait LocalObjectIdTransaction: Send + Sync {
 
     async fn abort(self: Box<Self>) -> Result<(), LocalObjectIdError>;
 
-    fn pending_ids(&self) -> &HashMap<i64, Arc<LocalDictionaryTerm>>;
+    /// Sets whether [`Self::commit`] makes the changes durable (default: `true`).
+    ///
+    /// Non-durable commits are visible to subsequent snapshots and transactions, but they are
+    /// lost on a crash unless a later durable commit follows. Use this for intermediate commits of
+    /// a large load, followed by a single durable commit at the end.
+    fn set_durable(&mut self, durable: bool);
+
+    /// Returns the number of terms that were added by this transaction.
+    fn num_pending(&self) -> usize;
+
+    /// Appends the terms that were added by this transaction, and their ids, to the builders.
+    fn append_pending(
+        &self,
+        ids: &mut Int64Builder,
+        terms: &mut PlainTermArrayElementBuilder,
+    );
 }

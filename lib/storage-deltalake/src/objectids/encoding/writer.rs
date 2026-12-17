@@ -118,7 +118,7 @@ impl DeltaObjectIdDictionaryWriter {
                     encoded_arrays.push(encoded);
                 }
 
-                if txn.pending_ids().len() > max_buffered_ids {
+                if txn.num_pending() > max_buffered_ids {
                     let txn_to_commit = state.active_txn.take().unwrap();
                     let sender_to_return = state.active_outcome_sender.take().unwrap();
 

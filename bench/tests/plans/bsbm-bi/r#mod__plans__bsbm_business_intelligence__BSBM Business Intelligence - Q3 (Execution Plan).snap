@@ -1,9 +1,10 @@
 ---
 source: bench/tests/plans/bsbm_business_intelligence.rs
+assertion_line: 43
 expression: "&string"
 ---
 ProjectionExec: expr=[product@0 as product, ENC_PT(ratio@3) as ratio]
-  SortExec: TopK(fetch=10), expr=[AS_SORTABLE_BYTES(DIV(xsd:float(monthCount@1), monthBeforeCount@2)) DESC, AS_SORTABLE_BYTES(ENC_TF(product@0)) ASC], preserve_partitioning=[false]
+  SortExec: TopK(fetch=10), expr=[AS_SORTABLE_BYTES(ratio@3) DESC, AS_SORTABLE_BYTES(ENC_TF(product@0)) ASC], preserve_partitioning=[false]
     DecodeObjectIdsExec: projections=[decode(product) as product, monthCount, monthBeforeCount, ratio]
       ProjectionExec: expr=[product@0 as product, monthCount@1 as monthCount, monthBeforeCount@2 as monthBeforeCount, DIV(xsd:float(monthCount@1), monthBeforeCount@2) as ratio]
         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product@0, product@0)], projection=[product@0, monthCount@1, monthBeforeCount@3]

@@ -55,7 +55,11 @@ async fn test_parquet_scan_filter_pushdown_with_equality_with_named_node() {
 
     assert_snapshot!(
         displayable(plan_pushed.as_ref()).indent(true),
-        @"ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/p1> ?o], blank_node_mode=Variable, file_groups={1 group: [[test.parquet]]}, projection=[ENC_PT(subject@1) as s], file_type=parquet, predicate=predicate@2 = <http://example.org/p1> AND object@3 = <http://example.org/o1>, pruning_predicate=object_null_count@2 != row_count@3 AND object_min@0 <= <http://example.org/o1> AND <http://example.org/o1> <= object_max@1, required_guarantees=[object in (<http://example.org/o1>)]"
+        @"
+    ProjectionExec: expr=[ENC_PT(s@0) as s]
+      FilterExec: o@1 = <http://example.org/o1>, projection=[s@0]
+        ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/p1> ?o], blank_node_mode=Variable, file_groups={1 group: [[test.parquet]]}, projection=[subject@1 as s, object@3 as o], file_type=parquet, predicate=predicate@2 = <http://example.org/p1>
+    "
     );
 }
 
@@ -385,7 +389,10 @@ async fn test_parquet_multi_file_scan_prunes_files_during_planning() {
     // Only the file that contains p2 remains in the plan.
     assert_snapshot!(
         displayable(explanation.execution_plan.as_ref()).indent(true),
-        @"ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/p2> ?o], blank_node_mode=Variable, file_groups={1 group: [[dataset/part-00001.parquet]]}, projection=[ENC_PT(subject@1) as s, ENC_PT(object@3) as o], file_type=parquet, predicate=predicate@2 = <http://example.org/p2>"
+        @"
+    ProjectionExec: expr=[ENC_PT(s@0) as s, ENC_PT(o@1) as o]
+      ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/p2> ?o], blank_node_mode=Variable, file_groups={1 group: [[dataset/part-00001.parquet]]}, projection=[subject@1 as s, object@3 as o], file_type=parquet, predicate=predicate@2 = <http://example.org/p2>
+    "
     );
     assert_eq!(count_solutions(results).await, 2);
 }
@@ -404,7 +411,10 @@ async fn test_parquet_multi_file_scan_all_files() {
     // The files are spread across the two partitions.
     assert_snapshot!(
         displayable(explanation.execution_plan.as_ref()).indent(true),
-        @"ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s ?p ?o], blank_node_mode=Variable, file_groups={2 groups: [[dataset/part-00000.parquet, dataset/part-00001.parquet], [dataset/part-00002.parquet]]}, projection=[ENC_PT(subject@1) as s, ENC_PT(object@3) as o], file_type=parquet"
+        @"
+    ProjectionExec: expr=[ENC_PT(s@0) as s, ENC_PT(o@1) as o]
+      ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s ?p ?o], blank_node_mode=Variable, file_groups={2 groups: [[dataset/part-00000.parquet, dataset/part-00001.parquet], [dataset/part-00002.parquet]]}, projection=[subject@1 as s, object@3 as o], file_type=parquet
+    "
     );
     assert_eq!(count_solutions(results).await, 6);
 

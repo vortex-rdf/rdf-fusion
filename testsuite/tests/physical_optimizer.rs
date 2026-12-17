@@ -7,7 +7,6 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
-use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_optimizer::limited_distinct_aggregation::LimitedDistinctAggregation;
 use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
@@ -20,7 +19,6 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displaya
 use rdf_fusion::common::DFResult;
 use rdf_fusion::common::config::OptimizationLevel;
 use rdf_fusion::encoding::QuadStorageEncodingName;
-use rdf_fusion::execution::sparql::optimizer::FastJoinSelection;
 use rdf_fusion::execution::sparql::{
     QueryOptions, create_optimizer_rules, create_pyhsical_optimizer_rules,
 };
@@ -115,7 +113,6 @@ struct RuleStats {
 
 #[derive(Debug, Default)]
 struct SuiteStats {
-    join_selection: Arc<RuleStats>,
     ensure_requirements: Arc<RuleStats>,
     limit_and_projection: Arc<RuleStats>,
     filter_pushdown_pre: Arc<RuleStats>,
@@ -128,18 +125,14 @@ struct SuiteStats {
 
 impl SuiteStats {
     fn assert_all_fast_paths_exercised(&self) {
-        for (name, stats) in [
-            ("FastJoinSelection", &self.join_selection),
-            ("SkippableEnsureRequirements", &self.ensure_requirements),
-        ] {
-            let invocations = stats.invocations.load(Ordering::Relaxed);
-            let unchanged = stats.unchanged.load(Ordering::Relaxed);
-            let changed = stats.changed.load(Ordering::Relaxed);
-            assert!(
-                invocations > 0 && unchanged > 0 && changed > 0,
-                "Expected {name} to exercise both unchanged and changed paths, got invocations={invocations}, unchanged={unchanged}, changed={changed}"
-            );
-        }
+        let stats = &self.ensure_requirements;
+        let invocations = stats.invocations.load(Ordering::Relaxed);
+        let unchanged = stats.unchanged.load(Ordering::Relaxed);
+        let changed = stats.changed.load(Ordering::Relaxed);
+        assert!(
+            invocations > 0 && unchanged > 0 && changed > 0,
+            "Expected SkippableEnsureRequirements to exercise both unchanged and changed paths, got invocations={invocations}, unchanged={unchanged}, changed={changed}"
+        );
         for (name, stats) in [
             (
                 "LimitPushdown + SinglePassProjectionPushdown",
@@ -258,7 +251,6 @@ fn wrap_with_verification(
     rules: Vec<PhysicalRuleRef>,
     stats: &SuiteStats,
 ) -> Vec<PhysicalRuleRef> {
-    let join_selection = JoinSelection::new();
     let ensure_requirements = EnsureRequirements::new();
     let output_requirements_remove = OutputRequirements::new_remove_mode();
     let limit_pushdown = LimitPushdown::new();
@@ -270,7 +262,6 @@ fn wrap_with_verification(
     let limited_distinct = LimitedDistinctAggregation::new();
     let pushdown_sort = PushdownSort::new();
 
-    let join_name = join_selection.name();
     let ensure_name = ensure_requirements.name();
     let output_req_name = output_requirements_remove.name();
     let limit_name = limit_pushdown.name();
@@ -282,7 +273,6 @@ fn wrap_with_verification(
     let limited_distinct_name = limited_distinct.name();
     let pushdown_sort_name = pushdown_sort.name();
 
-    let mut wrapped_join = 0usize;
     let mut wrapped_ensure = 0usize;
     let mut wrapped_limit_proj = 0usize;
 
@@ -291,18 +281,7 @@ fn wrap_with_verification(
 
     while let Some(rule) = iter.next() {
         let name = rule.name();
-        if name == join_name {
-            wrapped_join += 1;
-            wrapped.push(Arc::new(VerifyingRule {
-                label: "FastJoinSelection vs JoinSelection",
-                fast: vec![rule],
-                reference: vec![
-                    Arc::new(SwapNonInnerJoins),
-                    Arc::new(JoinSelection::new()),
-                ],
-                stats: Arc::clone(&stats.join_selection),
-            }));
-        } else if name == ensure_name {
+        if name == ensure_name {
             wrapped_ensure += 1;
             wrapped.push(Arc::new(VerifyingRule {
                 label: "SkippableEnsureRequirements vs EnsureRequirements",
@@ -378,7 +357,6 @@ fn wrap_with_verification(
         }
     }
 
-    assert_eq!(wrapped_join, 1, "Expected 1 FastJoinSelection in {level}");
     assert_eq!(
         wrapped_ensure, 1,
         "Expected 1 SkippableEnsureRequirements in {level}"
@@ -397,37 +375,6 @@ fn wrap_with_verification(
     }
 
     wrapped
-}
-
-/// Runs [`FastJoinSelection::swap_non_inner_joins`], such that [`JoinSelection`] (with
-/// `join_reordering` disabled) can serve as the reference for the rest of [`FastJoinSelection`].
-#[derive(Debug)]
-struct SwapNonInnerJoins;
-
-impl PhysicalOptimizerRule for SwapNonInnerJoins {
-    fn optimize(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        config: &ConfigOptions,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
-    }
-
-    fn optimize_with_context(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        context: &dyn PhysicalOptimizerContext,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        FastJoinSelection::swap_non_inner_joins(plan, context)
-    }
-
-    fn name(&self) -> &str {
-        "swap_non_inner_joins"
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
 }
 
 #[derive(Debug)]

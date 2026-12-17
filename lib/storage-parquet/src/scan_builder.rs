@@ -98,6 +98,7 @@ pub struct ParquetQuadScanBuilder<'a> {
     block_cache: Option<Arc<BlockCache>>,
     pushdown_projection: PushdownProjection,
     eager_pruning: bool,
+    key_refinement: bool,
     split_file_groups: Option<usize>,
     additional_filter: Option<Expr>,
     quad_table_switch: Option<QuadTableSwitch>,
@@ -119,6 +120,7 @@ impl<'a> ParquetQuadScanBuilder<'a> {
             block_cache: None,
             pushdown_projection: PushdownProjection::No,
             eager_pruning: false,
+            key_refinement: true,
             split_file_groups: None,
             additional_filter: None,
             quad_table_switch: None,
@@ -144,6 +146,18 @@ impl<'a> ParquetQuadScanBuilder<'a> {
     /// query planner.
     pub fn with_eager_pruning(mut self, eager_pruning: bool) -> Self {
         self.eager_pruning = eager_pruning;
+        self
+    }
+
+    /// Defines whether eager pruning decodes border data pages to narrow the row selection to exact
+    /// matches of the sort key (enabled by default).
+    ///
+    /// Disabling key refinement avoids reading data pages during planning, which is useful when
+    /// planning an alternative scan at execution time (e.g., for [`QuadTableSwitch`]): page-index
+    /// pruning still skips non-matching pages, and the pushed-down filter evaluates the remaining
+    /// rows when the scan executes.
+    pub fn with_key_refinement(mut self, key_refinement: bool) -> Self {
+        self.key_refinement = key_refinement;
         self
     }
 
@@ -277,12 +291,21 @@ impl<'a> ParquetQuadScanBuilder<'a> {
             .quad_table_switch
             .clone()
             .filter(|_| full_filter_is_pushable);
-        let scan = Arc::new(ParquetQuadScanExec::try_new(
+        let vortex_plan_parity = true;
+        let mut scan = Arc::new(ParquetQuadScanExec::try_new(
             pattern.clone(),
             data_source,
             planning_metrics,
             quad_table_switch,
+            vortex_plan_parity,
         )?);
+        // The Vortex storage splits its scans when they are created.
+        if let Some(split) = scan.repartitioned_by_rows(
+            self.session_state.config().target_partitions(),
+            self.session_state.config_options(),
+        )? {
+            scan = split;
+        }
 
         if full_filter_is_pushable {
             Ok(scan)
@@ -346,15 +369,41 @@ impl<'a> ParquetQuadScanBuilder<'a> {
     }
 
     /// Returns the factory for the readers of the Parquet files that read from `store`. The
-    /// metadata is served from the session's file metadata cache and the byte reads are cached in
-    /// the block cache.
-    fn reader_factory(&self, store: Arc<dyn ObjectStore>) -> BlockCachedReaderFactory {
+    /// metadata is served from the session's file metadata cache.
+    ///
+    /// On Unix, files on the local file system (i.e., `file://` URLs) are read directly and cached
+    /// by the page cache of the operating system (see [`OsPageCacheReaderFactory`]). As these
+    /// reads bypass `store`, they are additionally recorded in `bytes_read`, if given. Otherwise,
+    /// the byte reads are cached in the block cache.
+    ///
+    /// [`OsPageCacheReaderFactory`]: crate::os_page_cache_reader::OsPageCacheReaderFactory
+    fn reader_factory(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        #[cfg_attr(not(unix), expect(unused_variables))] bytes_read: Option<&Count>,
+    ) -> Arc<dyn ParquetFileReaderFactory> {
         let metadata_cache = self
             .session_state
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        BlockCachedReaderFactory::new(store, metadata_cache, self.block_cache.clone())
+
+        #[cfg(unix)]
+        if self.object_store_url.as_str().starts_with("file://") {
+            return Arc::new(
+                crate::os_page_cache_reader::OsPageCacheReaderFactory::new(
+                    store,
+                    metadata_cache,
+                )
+                .with_bytes_read(bytes_read.cloned()),
+            );
+        }
+
+        Arc::new(BlockCachedReaderFactory::new(
+            store,
+            metadata_cache,
+            self.block_cache.clone(),
+        ))
     }
 
     /// Returns the metadata size hint from the session's Parquet options.
@@ -380,7 +429,7 @@ impl<'a> ParquetQuadScanBuilder<'a> {
         let table_schema =
             TableSchemaBuilder::new(Arc::clone(base_schema.inner())).build();
 
-        let reader_factory = Arc::new(self.reader_factory(self.object_store()?));
+        let reader_factory = self.reader_factory(self.object_store()?, None);
 
         let mut parquet_source = ParquetSource::new(table_schema)
             .with_table_parquet_options(
@@ -461,9 +510,10 @@ impl<'a> ParquetQuadScanBuilder<'a> {
             bytes_scanned.clone(),
         ));
         let fetcher = ParquetMetadataFetcher::new(self.session_state, Arc::clone(&store));
-        let reader_factory = self.reader_factory(store);
+        let reader_factory = self.reader_factory(store, Some(bytes_scanned));
         let filters = self.create_pruning_filters(combined_logical_filter)?;
-        let (fetcher, reader_factory, filters) = (&fetcher, &reader_factory, &filters);
+        let (fetcher, reader_factory, filters) =
+            (&fetcher, reader_factory.as_ref(), &filters);
 
         // Up to `max_concurrent_files` files are pruned concurrently. Afterward, the remaining files
         // are put back into their original groups.
@@ -544,7 +594,7 @@ impl<'a> ParquetQuadScanBuilder<'a> {
     async fn prune_file(
         &self,
         fetcher: &ParquetMetadataFetcher,
-        reader_factory: &BlockCachedReaderFactory,
+        reader_factory: &dyn ParquetFileReaderFactory,
         filters: &PruningFilters,
         file: PartitionedFile,
     ) -> DFResult<Option<PrunedFile>> {
@@ -722,6 +772,7 @@ impl<'a> ParquetQuadScanBuilder<'a> {
             base_schema,
             execution_props: self.session_state.execution_props().clone(),
             enable_page_index: parquet_options.enable_page_index,
+            key_refinement: self.key_refinement,
             datafusion: OnceLock::new(),
         })
     }
@@ -733,7 +784,7 @@ type PrunedFile = (PartitionedFile, HashSet<String>);
 /// Context bundled for pruning a single partitioned file across phases.
 struct FilePruningContext<'a> {
     fetcher: &'a ParquetMetadataFetcher,
-    reader_factory: &'a BlockCachedReaderFactory,
+    reader_factory: &'a dyn ParquetFileReaderFactory,
     filters: &'a PruningFilters,
     schema: &'a Schema,
     metrics_set: ExecutionPlanMetricsSet,
@@ -919,7 +970,7 @@ async fn prune_pages_phase<'a>(
     };
 
     let proven = match &row_groups.simple_pruning {
-        Some(pruning) => {
+        Some(pruning) if ctx.filters.key_refinement => {
             refine_key(
                 ctx,
                 metadata_size_hint,
@@ -1088,6 +1139,8 @@ struct PruningFilters {
     execution_props: ExecutionProps,
     /// Whether the page index is used for pruning (`enable_page_index`).
     enable_page_index: bool,
+    /// Whether border data pages are decoded to refine the row selection to exact key matches.
+    key_refinement: bool,
     /// DataFusion's pruning predicates. They are only built if a file requires them, as building
     /// them is more expensive than pruning a file with the simple filter.
     datafusion: OnceLock<DataFusionFilters>,
