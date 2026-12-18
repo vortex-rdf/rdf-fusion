@@ -665,7 +665,7 @@ async fn dynamic_keeps_narrow_without_losing_rows() {
 }
 
 #[tokio::test]
-async fn a_subject_keep_reads_the_planned_index_view_in_its_order() {
+async fn a_subject_keep_narrows_the_planned_index_view() {
     let fixture = generated().await;
     let plan = fixture
         .scan(&default_graph("?s", "<http://ex/p1>", "?o"), None)
@@ -673,7 +673,9 @@ async fn a_subject_keep_reads_the_planned_index_view_in_its_order() {
     let scan = scan_of(&plan);
     assert_eq!(scan.served_component(), Some("index:posg"));
     assert_eq!(scan.partitions.get(), 1);
-    // The base sorts `s103` before `s25`; the index sorts their objects `o3` after `o25`.
+    // The base sorts `s103` before `s25`; the index sorts their objects `o3` after `o25`. The
+    // kept rows may come in either order, as the keep's path decides it, and the scan declares
+    // none: they are compared sorted.
     let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
     let mut codes = Vec::new();
     for name in ["s103", "s25"] {
@@ -683,9 +685,11 @@ async fn a_subject_keep_reads_the_planned_index_view_in_its_order() {
     let filter =
         in_list(Arc::clone(&subject), codes, &false, &plan.schema()).expect("an IN list");
     let narrowed = pushed(&plan, vec![dynamic(vec![subject], filter)]);
+    let mut rows = fixture.partition_rows(&narrowed, 0).await;
+    rows.sort();
     assert_eq!(
-        fixture.partition_rows(&narrowed, 0).await,
-        [vec![ex("s25"), ex("o25")], vec![ex("s103"), ex("o3")]]
+        rows,
+        [vec![ex("s103"), ex("o3")], vec![ex("s25"), ex("o25")]]
     );
     assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
     assert_eq!(metric(&narrowed, "keep_set_codes"), Some(2));
