@@ -99,25 +99,28 @@ fn id(code: TermCode) -> ScalarValue {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use futures::stream;
     use std::sync::Arc;
-    use vortex_rdf_core::{RowCountHint, SelectionKind};
+    use vortex_rdf_core::{LayoutStrategy, RowCountHint, VortexRdfStore};
 
+    /// Statistics with `rows` and `code_bounds`, the two fields `scan_statistics` reads. The
+    /// others are an empty store's, so the tests name no other field of `ViewStatistics`.
     fn view(
         rows: RowCountHint,
         code_bounds: [Option<(TermCode, TermCode)>; 4],
     ) -> ViewStatistics {
-        ViewStatistics {
-            rows,
-            sort_order: None,
-            code_bounds,
-            selection: SelectionKind::All,
-            served_component: None,
-            pending_filter: false,
-            tombstones: 0,
-            tail_rows: 0,
-            file_backed: false,
-            generation: 0,
-        }
+        let empty = tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(VortexRdfStore::from_quads(
+                stream::empty(),
+                LayoutStrategy::Dictionary,
+                vec![],
+            ))
+            .expect("an empty store builds");
+        let mut statistics = empty.view_statistics().expect("statistics");
+        statistics.rows = rows;
+        statistics.code_bounds = code_bounds;
+        statistics
     }
 
     fn inexact_id(code: i64) -> Precision<ScalarValue> {
