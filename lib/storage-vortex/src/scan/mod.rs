@@ -66,9 +66,8 @@ pub(crate) struct ScanOptions {
 /// first poll of any partition narrows the view once, for all partitions:
 /// - it keeps the active graphs the match could not express, and the codes that the dynamic
 ///   filters pushed into the scan (e.g., by a hash join) still admit; on a view an index
-///   serves, vortex-rdf keeps the rows through the index, in its order, by the cheapest of a
-///   search of the index's run, the kept subjects located in the subject-sorted base, or a pass
-///   over the run;
+///   serves, vortex-rdf keeps the rows by the cheapest of a search of the index's run, the kept
+///   subjects located in the subject-sorted base, or a pass over the run;
 /// - with a `fetch`, it takes the view's first `fetch` rows, unless a repeated variable or a
 ///   `hash_lookup` is checked per batch;
 /// - it cuts the view into contiguous partitions, in the view's order.
@@ -80,9 +79,10 @@ pub(crate) struct ScanOptions {
 ///   are dropped;
 /// - with a `fetch`, a partition stops once it has emitted `fetch` rows.
 ///
-/// Scans declare no output ordering. The dynamic filters narrow the scan via keeps, and any
-/// residual `hash_lookup` predicates are evaluated per batch; the scan still answers
-/// `PushedDown::No` so the join checks exact equality.
+/// Scans declare no output ordering: a keep may change the order of the view's rows (vortex-rdf
+/// may read the subjects it locates in the base in base order). The dynamic filters narrow the
+/// scan via keeps, and any residual `hash_lookup` predicates are evaluated per batch; the scan
+/// still answers `PushedDown::No` so the join checks exact equality.
 #[derive(Clone)]
 pub struct VortexQuadScanExec {
     /// The scanned pattern, as displayed.
