@@ -2,8 +2,8 @@
 
 use crate::VortexObjectIdDictionary;
 use crate::error::VortexStorageError;
-use crate::pattern::{Resolution, resolve_pattern};
-use crate::scan::{ScanOptions, SwitchTarget, VortexQuadScanExec};
+use crate::pattern::resolve_pattern;
+use crate::scan::{ScanOptions, VortexQuadScanExec};
 use crate::statistics::MIN_ROWS_PER_PARTITION;
 use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -25,6 +25,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use vortex_rdf_core::{QuadColumn, VortexRdfStore};
+
+/// The rows of each chunk of the graph column that the named graphs are read from.
+const GRAPH_CHUNK_ROWS: usize = 65_536;
 
 /// A snapshot of a [`VortexQuadStorage`](crate::VortexQuadStorage): the (immutable) store itself.
 #[derive(Clone)]
@@ -57,8 +60,7 @@ impl VortexQuadStorageSnapshot {
             dictionary,
             encoding,
             named_graphs: Arc::new(OnceCell::new()),
-            min_rows_per_partition: NonZeroUsize::new(MIN_ROWS_PER_PARTITION)
-                .unwrap_or(NonZeroUsize::MIN),
+            min_rows_per_partition: MIN_ROWS_PER_PARTITION,
         }
     }
 
@@ -84,7 +86,7 @@ impl VortexQuadStorageSnapshot {
     async fn compute_named_graphs(&self) -> Result<ArrayRef, VortexStorageError> {
         let default_graph = self.dictionary.default_graph_code();
         let mut codes = BTreeSet::new();
-        let mut chunks = self.store.code_chunks(&[QuadColumn::G], 65_536)?;
+        let mut chunks = self.store.code_chunks(&[QuadColumn::G], GRAPH_CHUNK_ROWS)?;
         while let Some(chunk) = chunks.next().await {
             for column in chunk? {
                 codes.extend(
@@ -119,13 +121,11 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
                     .map_err(DataFusionError::from)?,
             ),
         };
-        let resolved =
-            match resolve_pattern(pattern, projection.as_deref(), &self.dictionary)
-                .await?
-            {
-                Resolution::Empty => return Ok(Arc::new(EmptyExec::new(schema))),
-                Resolution::Resolved(resolved) => resolved,
-            };
+        let Some(resolved) =
+            resolve_pattern(pattern, projection.as_deref(), &self.dictionary).await?
+        else {
+            return Ok(Arc::new(EmptyExec::new(schema)));
+        };
         let view = self
             .store
             .match_pattern(
@@ -141,18 +141,13 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
             view,
             resolved,
             schema,
-            self.dictionary.default_graph_code(),
             self.dictionary.dictionary_id(),
             ScanOptions {
                 batch_size: session_state.config().batch_size(),
                 target_partitions: session_state.config().target_partitions(),
                 min_rows_per_partition: self.min_rows_per_partition,
             },
-        )?
-        .with_switch(SwitchTarget {
-            base: self.store.clone(),
-            dictionary: Arc::clone(&self.dictionary),
-        });
+        )?;
         Ok(Arc::new(scan))
     }
 
@@ -187,7 +182,6 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use crate::VortexQuadStorage;
     use crate::test_util::{FIXTURE_STORES, Fixture, FixtureStore, quad_pattern};
     use datafusion::common::stats::Precision;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
@@ -213,11 +207,8 @@ mod tests {
     async fn named_graphs_exclude_the_default_graph() {
         for kind in FIXTURE_STORES {
             let fixture = Fixture::new(kind).await;
-            let storage = VortexQuadStorage::from_store(fixture.store.clone())
-                .await
-                .expect("storage opens");
             let state = SessionContext::new().state();
-            let snapshot = storage.snapshot().await.expect("snapshot");
+            let snapshot = fixture.storage.snapshot().await.expect("snapshot");
             let graphs = snapshot.named_graphs(&state).await.expect("graphs");
             assert_eq!(
                 fixture.rows(graphs).await,
@@ -233,11 +224,8 @@ mod tests {
     #[tokio::test]
     async fn scan_schema_matches_the_pattern_schema() {
         let fixture = Fixture::new(FixtureStore::Resident).await;
-        let storage = VortexQuadStorage::from_store(fixture.store.clone())
-            .await
-            .expect("storage opens");
         let state = SessionContext::new().state();
-        let snapshot = storage.snapshot().await.expect("snapshot");
+        let snapshot = fixture.storage.snapshot().await.expect("snapshot");
         let pattern = pattern(
             ActiveGraph::AnyNamedGraph,
             Some("g"),
@@ -245,7 +233,7 @@ mod tests {
             "<http://ex/p>",
             "?o",
         );
-        let encoding: QuadStorageEncoding = storage.encoding();
+        let encoding: QuadStorageEncoding = fixture.storage.encoding();
         let full = compute_quad_pattern_schema(&pattern, &encoding);
         let plan = snapshot
             .scan_quad_pattern(&pattern, None, &state)

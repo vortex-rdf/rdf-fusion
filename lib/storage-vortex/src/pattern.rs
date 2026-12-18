@@ -25,6 +25,9 @@ pub(crate) struct ResolvedPattern {
     pub object: Option<Term>,
     pub graph: Option<GraphName>,
     pub graph_keep: Option<Keep>,
+    /// The code of the default graph, which is NULL in the graph column. `None` when no matched
+    /// row can lie in the default graph (e.g., `GRAPH ?g`), so the graph ids get no null mask.
+    pub default_graph: Option<TermCode>,
     pub outputs: Vec<OutputColumn>,
     pub equalities: Vec<(QuadColumn, QuadColumn)>,
 }
@@ -49,35 +52,6 @@ impl ResolvedPattern {
         }
         columns
     }
-
-    /// Whether a matched row can lie in the default graph, whose code is `default`: neither the
-    /// constant graph nor the graph keep rules it out.
-    pub fn may_match_default_graph(&self, default: TermCode) -> bool {
-        self.graph.as_ref().is_none_or(GraphName::is_default_graph)
-            && self
-                .graph_keep
-                .as_ref()
-                .is_none_or(|keep| keep.admits(default))
-    }
-
-    /// Whether the match slot of `column` holds a constant.
-    pub fn is_bound(&self, column: QuadColumn) -> bool {
-        match column {
-            QuadColumn::S => self.subject.is_some(),
-            QuadColumn::P => self.predicate.is_some(),
-            QuadColumn::O => self.object.is_some(),
-            QuadColumn::G => self.graph.is_some(),
-        }
-    }
-}
-
-/// The outcome of resolving a pattern.
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // short-lived; the interface fixes the variant's shape
-pub(crate) enum Resolution {
-    /// The pattern cannot match any quad.
-    Empty,
-    Resolved(ResolvedPattern),
 }
 
 fn column_of(component: QuadComponent) -> QuadColumn {
@@ -124,20 +98,20 @@ fn bound_names(pattern: &QuadPattern) -> [Option<String>; 4] {
     ]
 }
 
-/// Resolves `pattern` for a store behind `dictionary`.
+/// Resolves `pattern` for a store behind `dictionary`; `None` when it cannot match any quad.
 ///
 /// `projection` indexes the outputs of `QuadPattern::compute_projected_components`.
 pub(crate) async fn resolve_pattern(
     pattern: &QuadPattern,
     projection: Option<&[usize]>,
     dictionary: &VortexObjectIdDictionary,
-) -> Result<Resolution, VortexStorageError> {
+) -> Result<Option<ResolvedPattern>, VortexStorageError> {
     let mode = pattern.blank_node_mode;
     let subject = match constant(&pattern.triple_pattern.subject, mode) {
         None => None,
         Some(Term::NamedNode(node)) => Some(node.into()),
         Some(Term::BlankNode(node)) => Some(node.into()),
-        Some(Term::Literal(_)) => return Ok(Resolution::Empty),
+        Some(Term::Literal(_)) => return Ok(None),
     };
     let predicate = match &pattern.triple_pattern.predicate {
         NamedNodePattern::NamedNode(node) => Some(node.clone()),
@@ -145,17 +119,19 @@ pub(crate) async fn resolve_pattern(
     };
     let object = constant(&pattern.triple_pattern.object, mode);
 
-    let mut graph = None;
-    let mut graph_keep = None;
-    match &pattern.active_graph {
-        ActiveGraph::DefaultGraph => graph = Some(GraphName::DefaultGraph),
+    // The graph the match binds, the keep of the graphs it cannot bind, and the default graph's
+    // code where a matched row can lie in the default graph.
+    let default = dictionary.default_graph_code();
+    let (graph, graph_keep, default_graph) = match &pattern.active_graph {
+        ActiveGraph::DefaultGraph => (Some(GraphName::DefaultGraph), None, default),
         ActiveGraph::Union(graphs) => match graphs.as_slice() {
-            [] => return Ok(Resolution::Empty),
+            [] => return Ok(None),
             [single] => {
                 if dictionary.encode_graph(single.as_ref()).await?.is_none() {
-                    return Ok(Resolution::Empty);
+                    return Ok(None);
                 }
-                graph = Some(single.clone());
+                let default_graph = default.filter(|_| single.is_default_graph());
+                (Some(single.clone()), None, default_graph)
             }
             several => {
                 let mut codes: Vec<TermCode> = Vec::new();
@@ -165,21 +141,23 @@ pub(crate) async fn resolve_pattern(
                     }
                 }
                 if codes.is_empty() {
-                    return Ok(Resolution::Empty);
+                    return Ok(None);
                 }
-                graph_keep = Some(Keep::set(codes));
+                let default_graph = default.filter(|code| codes.contains(code));
+                (None, Some(Keep::set(codes)), default_graph)
             }
         },
         ActiveGraph::AnyNamedGraph => {
-            if let Some(default) = dictionary.default_graph_code() {
-                // The default graph's spelling is the empty string, which sorts before every
-                // other term, so its code is the smallest: all named graphs lie above it.
+            // The default graph's spelling is the empty string, which sorts before every other
+            // term, so its code is the smallest: all named graphs lie above it.
+            let keep = default.map(|default| {
                 debug_assert_eq!(default, 0, "the default graph has the first code");
-                graph_keep = Some(Keep::range(default + 1..TermCode::MAX));
-            }
+                Keep::range(default + 1..TermCode::MAX)
+            });
+            (None, keep, None)
         }
-        ActiveGraph::AllGraphs => {}
-    }
+        ActiveGraph::AllGraphs => (None, None, default),
+    };
 
     let mut outputs: Vec<OutputColumn> = pattern
         .compute_projected_components()
@@ -206,12 +184,13 @@ pub(crate) async fn resolve_pattern(
         }
     }
 
-    Ok(Resolution::Resolved(ResolvedPattern {
+    Ok(Some(ResolvedPattern {
         subject,
         predicate,
         object,
         graph,
         graph_keep,
+        default_graph,
         outputs,
         equalities,
     }))
@@ -230,7 +209,7 @@ mod tests {
         spo: [&str; 3],
         mode: BlankNodeMatchingMode,
         projection: Option<&[usize]>,
-    ) -> Resolution {
+    ) -> Option<ResolvedPattern> {
         let pattern =
             quad_pattern(active_graph, graph_variable, spo[0], spo[1], spo[2], mode);
         resolve_pattern(&pattern, projection, &fixture.dictionary)
@@ -238,11 +217,8 @@ mod tests {
             .expect("resolves")
     }
 
-    fn resolved(resolution: Resolution) -> ResolvedPattern {
-        match resolution {
-            Resolution::Resolved(pattern) => pattern,
-            Resolution::Empty => panic!("expected a resolved pattern"),
-        }
+    fn resolved(resolution: Option<ResolvedPattern>) -> ResolvedPattern {
+        resolution.expect("expected a resolved pattern")
     }
 
     fn out(column: QuadColumn, name: &str) -> OutputColumn {
@@ -282,6 +258,8 @@ mod tests {
         assert_eq!(r.outputs, vec![out(QuadColumn::O, "o")]);
         assert!(r.equalities.is_empty());
         assert_eq!(r.graph_keep, None);
+        // The default graph's rows have NULL graph ids.
+        assert_eq!(r.default_graph, fixture.dictionary.default_graph_code());
     }
 
     #[tokio::test]
@@ -296,7 +274,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(resolution, Resolution::Empty));
+        assert!(resolution.is_none());
     }
 
     #[tokio::test]
@@ -413,6 +391,11 @@ mod tests {
         let mode = BlankNodeMatchingMode::Variable;
         let g1 = graph("http://ex/g1");
         let g2 = graph("http://ex/g2");
+        // The code that is NULL in the graph column: the default graph's, where it can match.
+        let default = fixture
+            .dictionary
+            .default_graph_code()
+            .expect("the fixture has default-graph quads");
 
         let r = resolved(
             resolve(
@@ -427,11 +410,12 @@ mod tests {
         );
         assert_eq!(r.graph, Some(g1.clone()));
         assert_eq!(r.graph_keep, None);
+        assert_eq!(r.default_graph, None);
 
         let r = resolved(
             resolve(
                 &fixture,
-                ActiveGraph::Union(vec![g1, g2]),
+                ActiveGraph::Union(vec![g1.clone(), g2]),
                 None,
                 spo,
                 mode,
@@ -445,25 +429,42 @@ mod tests {
             fixture.code("<http://ex/g2>").await,
         ];
         assert_eq!(r.graph_keep, Some(Keep::set(codes)));
+        assert_eq!(r.default_graph, None);
+
+        let r = resolved(
+            resolve(
+                &fixture,
+                ActiveGraph::Union(vec![GraphName::DefaultGraph, g1]),
+                None,
+                spo,
+                mode,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(r.graph_keep, Some(Keep::set([default, codes[0]])));
+        assert_eq!(r.default_graph, Some(default));
 
         for unknown in [
             ActiveGraph::Union(vec![graph("http://ex/nope")]),
             ActiveGraph::Union(vec![]),
         ] {
             let resolution = resolve(&fixture, unknown, None, spo, mode, None).await;
-            assert!(matches!(resolution, Resolution::Empty));
+            assert!(resolution.is_none());
         }
 
         let r = resolved(
             resolve(&fixture, ActiveGraph::AnyNamedGraph, None, spo, mode, None).await,
         );
         assert_eq!(r.graph_keep, Some(Keep::Range(1, TermCode::MAX)));
+        assert_eq!(r.default_graph, None);
 
         let r = resolved(
             resolve(&fixture, ActiveGraph::AllGraphs, None, spo, mode, None).await,
         );
         assert_eq!(r.graph, None);
         assert_eq!(r.graph_keep, None);
+        assert_eq!(r.default_graph, Some(default));
     }
 
     #[tokio::test]

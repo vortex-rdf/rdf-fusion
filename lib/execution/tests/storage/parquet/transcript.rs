@@ -233,8 +233,8 @@ async fn transcript_in_list_named_graphs() {
       GET_RANGES gpos/part_0.parquet  data(rg=4: graph[dict+p0], predicate[dict+p0])
 
     === Scan Plan ===
-      predicate: graph@0 = <http://example.org/g1> OR graph@0 = <http://example.org/g2>
-      estimated_rows: Inexact(4)
+      predicate: none
+      estimated_rows: Exact(4)
       file: gpos/part_0.parquet
         RG 0: Skip
         RG 1: Skip
@@ -242,11 +242,9 @@ async fn transcript_in_list_named_graphs() {
         RG 3: Selection([7..8]) (1/8 rows)
         RG 4: Selection([0..3]) (3/7 rows)
 
-    === Execution I/O (4 requests) ===
-      GET_RANGES gpos/part_0.parquet  data(rg=3: graph[dict+p0..=p1])
-      GET_RANGES gpos/part_0.parquet  data(rg=3: object[p1], subject[p1])
-      GET_RANGES gpos/part_0.parquet  data(rg=4: graph[dict+p0..=p1])
-      GET_RANGES gpos/part_0.parquet  data(rg=4: object[p0], subject[p0])
+    === Execution I/O (2 requests) ===
+      GET_RANGES gpos/part_0.parquet  data(rg=3: graph[dict+p1], object[p1], subject[p1])
+      GET_RANGES gpos/part_0.parquet  data(rg=4: graph[dict+p0], object[p0], subject[p0])
 
     result_rows: 4
     ");

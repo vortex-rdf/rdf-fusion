@@ -28,11 +28,13 @@
 //! - the constants of the pattern, and the active graphs, as matches (index-served when the store
 //!   has the index);
 //! - the dynamic filters of hash joins, as keeps on the join columns (sets, or ranges), at the
-//!   first poll; a range that holds all codes of its column is skipped;
-//! - a `LIMIT`, as a window over the view, when no repeated variable needs a check;
-//! - partitioning: contiguous pieces of the view, in the view's order;
-//! - runtime base-table switch: when an index-served scan receives a selective subject dynamic
-//!   filter that its index order cannot bisect, it switches to the subject-sorted base table.
+//!   first poll; a range that holds all codes of its column is skipped, and vortex-rdf serves a
+//!   keep on an index-served view through the index (a search of its run, or the kept subjects
+//!   located in the subject-sorted base). A join's `hash_lookup`, which no keep expresses, is
+//!   checked on each batch instead;
+//! - a `LIMIT`, as a window over the view, when no repeated variable or `hash_lookup` needs a
+//!   check on the batches;
+//! - partitioning: contiguous pieces of the view, in the view's order.
 //!
 //! # Partitions
 //!
@@ -40,7 +42,6 @@
 //! [`VortexQuadStorage::with_min_rows_per_partition`] to change the rows per partition; the CLI
 //! reads the environment variable `RDF_FUSION_VORTEX_MIN_ROWS_PER_PARTITION` (a positive integer).
 
-mod convert;
 mod dictionary;
 mod dynamic_filters;
 mod error;

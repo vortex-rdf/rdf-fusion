@@ -1,6 +1,6 @@
 use crate::error::DeltaQuadsStorageError;
 use crate::local_object_ids::{
-    LocalObjectIdDictionary, LocalObjectIdTransaction, RedbObjectIdDictionaryBuilder,
+    LocalDictionaryBuilder, LocalObjectIdDictionary, LocalObjectIdTransaction,
 };
 use crate::objectids::encoding::writer::DeltaObjectIdDictionaryWriter;
 use crate::objectids::{DeltaObjectIdClaimer, ObjectIdClaimerPutMode};
@@ -37,6 +37,18 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+/// While syncing the local dictionary, a commit is made durable after this many terms have been
+/// added since the last durable commit.
+///
+/// Other commits are not durable, which avoids syncing to disk for every Delta version. If the
+/// sync is interrupted, it resumes from the last durable commit, so this bounds the lost work. It
+/// also bounds the growth of the redb file, which cannot reuse freed pages before a durable commit.
+const SYNC_DURABLE_COMMIT_TERMS: usize = 10_000_000;
+
+/// While syncing the local dictionary, a commit is made durable after this many Delta versions
+/// since the last durable commit (see [`SYNC_DURABLE_COMMIT_TERMS`]).
+const SYNC_DURABLE_COMMIT_VERSIONS: usize = 1_000;
+
 /// Returns how the claimer writes claims of object ids.
 ///
 /// On the local file system (`file://`), the storage is assumed to be used by a single node.
@@ -59,7 +71,7 @@ fn claimer_put_mode(
 /// The path is unique for the location and the id of the table. A table that is created again at
 /// the same location (e.g., after deleting the storage) has a new id and, therefore, a new local
 /// dictionary. Otherwise, the local dictionary of the deleted table would be used.
-fn get_redb_path(
+fn get_local_dictionary_path(
     options: &RdfFusionOptions,
     table: &DeltaTable,
 ) -> Result<Option<std::path::PathBuf>, DeltaQuadsStorageError> {
@@ -89,14 +101,11 @@ fn get_redb_path(
         write!(&mut dir_name, "{byte:02x}").unwrap();
     }
 
-    info!(
-        "Using redb database file '{dir_name}/dictionary.redb' for location '{location}'."
-    );
+    info!("Using local dictionary directory '{dir_name}' for location '{location}'.");
     Ok(Some(
         std::path::PathBuf::from(work_dir)
             .join("dictionaries")
-            .join(dir_name)
-            .join("dictionary.redb"),
+            .join(dir_name),
     ))
 }
 
@@ -107,8 +116,8 @@ fn create_local_dictionary(
     claimer: Arc<DeltaObjectIdClaimer>,
 ) -> Result<Arc<dyn LocalObjectIdDictionary>, DeltaQuadsStorageError> {
     let builder = match &db_path {
-        Some(path) => RedbObjectIdDictionaryBuilder::new_on_disk(path),
-        None => RedbObjectIdDictionaryBuilder::new_in_memory(),
+        Some(path) => LocalDictionaryBuilder::new_on_disk(path),
+        None => LocalDictionaryBuilder::new_in_memory(),
     };
     let dictionary = builder
         .with_cache_size(options.storage.delta.object_id_cache_size)
@@ -163,7 +172,7 @@ impl DeltaObjectIdDictionary {
             .await?;
         let table_schema = Arc::new(Schema::new(arrow_columns));
 
-        let db_path = get_redb_path(options, &table)?;
+        let db_path = get_local_dictionary_path(options, &table)?;
         let put_mode = claimer_put_mode(options, log_store.config().location());
         let claimer = Arc::new(DeltaObjectIdClaimer::new(
             Arc::clone(&log_store),
@@ -219,7 +228,7 @@ impl DeltaObjectIdDictionary {
             put_mode,
         ));
 
-        let db_path = get_redb_path(&options, &table)?;
+        let db_path = get_local_dictionary_path(&options, &table)?;
         let local_dictionary = create_local_dictionary(&options, db_path, claimer)?;
 
         let table = Arc::new(RwLock::new(table));
@@ -333,7 +342,10 @@ impl DeltaObjectIdDictionary {
             transactions.len()
         );
 
-        for tx in transactions {
+        let num_transactions = transactions.len();
+        let mut terms_since_durable = 0;
+        let mut versions_since_durable = 0;
+        for (index, tx) in transactions.into_iter().enumerate() {
             let file_paths: Vec<String> = tx
                 .added_files
                 .into_iter()
@@ -364,12 +376,24 @@ impl DeltaObjectIdDictionary {
 
                 info!(
                     "Committing {} entries to dictionary for version {}...",
-                    txn.pending_ids().len(),
+                    txn.num_pending(),
                     tx.version
                 );
             }
 
+            // Only the last commit must be durable. Intermediate durable commits bound the work
+            // that is lost if the sync is interrupted.
+            terms_since_durable += txn.num_pending();
+            versions_since_durable += 1;
+            let durable = index + 1 == num_transactions
+                || terms_since_durable >= SYNC_DURABLE_COMMIT_TERMS
+                || versions_since_durable >= SYNC_DURABLE_COMMIT_VERSIONS;
+            txn.set_durable(durable);
             txn.commit(tx.version).await?;
+            if durable {
+                terms_since_durable = 0;
+                versions_since_durable = 0;
+            }
         }
 
         Ok(())
@@ -384,7 +408,7 @@ impl DeltaObjectIdDictionary {
         txn: &dyn LocalObjectIdTransaction,
         parquet_options: &TableParquetOptions,
     ) -> Result<bool, DeltaQuadsStorageError> {
-        let pending_count = txn.pending_ids().len();
+        let pending_count = txn.num_pending();
         if pending_count == 0 {
             return Ok(true);
         }
@@ -394,15 +418,7 @@ impl DeltaObjectIdDictionary {
         let mut id_builder = Int64Builder::with_capacity(pending_count);
         let mut term_builder = PlainTermArrayElementBuilder::new();
 
-        for (id, term) in txn.pending_ids() {
-            id_builder.append_value(*id);
-            term_builder.append_raw(
-                term.term_type,
-                &term.value,
-                term.data_type.as_deref(),
-                term.language.as_deref(),
-            );
-        }
+        txn.append_pending(&mut id_builder, &mut term_builder);
 
         let term_array = term_builder.finish().into_array_ref();
         let id_array = Arc::new(id_builder.finish()) as ArrayRef;

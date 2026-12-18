@@ -1,151 +1,93 @@
 //! Translation of DataFusion's hash-join dynamic filters into vortex-rdf [`Keep`]s.
 //!
 //! `HashJoinExec` pushes the following filters to the probe side:
-//! - `CollectLeft`: `col >= min AND col <= max AND col IN (SET) ([..])` (the IN list is missing if
-//!   the build side has too many distinct values).
+//! - `CollectLeft`: `col >= min AND col <= max AND col IN (SET) ([..])` (a `hash_lookup` replaces
+//!   the IN list if the build side has too many distinct values).
 //! - `Partitioned`: `CASE hash(col) % n WHEN 0 THEN <filter of partition 0> ... ELSE false END`.
 //!   A row matches the filter of at most one partition.
 //!
 //! Anything that is not understood is ignored, as keeps only need to be necessary conditions.
+//! A `hash_lookup` cannot become a keep: the parts that hold one are left as a residual filter,
+//! which the scan evaluates per batch.
 
+use crate::pattern::OutputColumn;
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, Literal,
 };
-use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{
+    PhysicalExpr, ScalarFunctionExpr, conjunction_opt, split_conjunction,
+};
 use datafusion::physical_plan::joins::HashTableLookupExpr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use vortex_rdf_core::{Keep, QuadColumn, TermCode};
 
 /// The maximum number of values of an IN list that becomes a [`Keep::set`].
-pub(crate) const KEEP_SET_CAP: usize = 4096;
+const KEEP_SET_CAP: usize = 4096;
+
+/// What the current values of a scan's dynamic filters imply for the scan.
+pub(crate) struct PushedFilters {
+    /// The keeps on the scan's output columns, in column order.
+    pub keeps: Vec<(QuadColumn, Keep)>,
+    /// The conjunction of the parts that hold a `hash_lookup`, which the scan evaluates per batch.
+    pub residual: Option<Arc<dyn PhysicalExpr>>,
+}
 
 /// Returns whether `expr` contains a [`DynamicFilterPhysicalExpr`].
 pub(crate) fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    !dynamic_filters(expr).is_empty()
+    // The closure never fails.
+    matches!(
+        expr.exists(|node| Ok(node.is::<DynamicFilterPhysicalExpr>())),
+        Ok(true)
+    )
 }
 
-/// Extracts the residual join `hash_lookup` predicates from the current values of `filters`.
+/// Reads the current value of each dynamic filter in `filters` once, for a scan of `outputs`.
+///
+/// Only the dynamic filters that are conjuncts of a filter are read: below any other operator
+/// (`NOT`, `OR`, ...), a filter is no necessary condition by itself. The static parts of the
+/// filters are ignored.
 ///
 /// When a hash join's build side is too large for an `IN` list, DataFusion pushes
 /// `bounds AND hash_lookup` (or, for partitioned joins, a `CASE` whose branches contain
-/// `hash_lookup`). The `bounds` become vortex-rdf range keeps; the `hash_lookup` conjuncts are
-/// returned here so the scan can drop non-matching rows per batch before they reach the join.
-pub(crate) fn hash_lookup_filters(
+/// `hash_lookup`). The bounds become keeps; the parts that hold a `hash_lookup` become the
+/// residual, so the scan drops non-matching rows per batch before they reach the join.
+pub(crate) fn read_dynamic_filters(
     filters: &[Arc<dyn PhysicalExpr>],
-) -> datafusion::common::Result<Vec<Arc<dyn PhysicalExpr>>> {
-    let mut residual = Vec::new();
-    for filter in filters {
-        collect_hash_lookups(filter, &mut residual)?;
-    }
-    Ok(residual)
-}
-
-fn collect_hash_lookups(
-    expr: &Arc<dyn PhysicalExpr>,
-    out: &mut Vec<Arc<dyn PhysicalExpr>>,
-) -> datafusion::common::Result<()> {
-    if let Some(dynamic) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
-        collect_resolved_hash_lookups(&dynamic.current()?, out);
-        return Ok(());
-    }
-    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
-        && *binary.op() == Operator::And
-    {
-        collect_hash_lookups(binary.left(), out)?;
-        collect_hash_lookups(binary.right(), out)?;
-    }
-    Ok(())
-}
-
-fn collect_resolved_hash_lookups(
-    expr: &Arc<dyn PhysicalExpr>,
-    out: &mut Vec<Arc<dyn PhysicalExpr>>,
-) {
-    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
-        && *binary.op() == Operator::And
-    {
-        collect_resolved_hash_lookups(binary.left(), out);
-        collect_resolved_hash_lookups(binary.right(), out);
-        return;
-    }
-    if contains_hash_lookup(expr) {
-        out.push(Arc::clone(expr));
-    }
-}
-
-fn contains_hash_lookup(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    let mut found = false;
-    let _ = expr.apply(|node| {
-        if node.is::<HashTableLookupExpr>() {
-            found = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
-}
-
-/// Returns the keeps implied by the current values of the dynamic filters inside `filters`.
-///
-/// `columns` maps the output field names of the scan to quad columns.
-pub(crate) fn keeps_from_dynamic_filters(
-    filters: &[Arc<dyn PhysicalExpr>],
-    columns: &HashMap<String, QuadColumn>,
-) -> datafusion::common::Result<Vec<(QuadColumn, Keep)>> {
+    outputs: &[OutputColumn],
+) -> datafusion::common::Result<PushedFilters> {
     let mut constraints = Constraints::default();
-    for filter in filters {
-        constraints = constraints.and(pushed_constraints(filter)?);
-    }
-
-    let mut keeps = Vec::new();
-    for (name, constraint) in constraints.0 {
-        let Some(column) = columns.get(&name) else {
+    let mut residuals = Vec::new();
+    for conjunct in filters.iter().flat_map(split_conjunction) {
+        let Some(dynamic) = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>() else {
             continue;
         };
-        if let Some(keep) = constraint.into_keep() {
-            keeps.push((*column, keep));
+        let current = dynamic.current()?;
+        for part in split_conjunction(&current) {
+            constraints = constraints.and(constraints_of(part)?);
+            if part.exists(|node| Ok(node.is::<HashTableLookupExpr>()))? {
+                residuals.push(Arc::clone(part));
+            }
         }
     }
+
+    let mut keeps: Vec<_> = constraints
+        .0
+        .into_iter()
+        .filter_map(|(name, constraint)| {
+            let output = outputs.iter().find(|output| output.name == name)?;
+            Some((output.column, constraint.into_keep()?))
+        })
+        .collect();
     keeps.sort_by_key(|(column, _)| *column as u8);
-    Ok(keeps)
-}
-
-/// Returns the constraints of a pushed filter. Static parts are ignored: only dynamic filters
-/// reachable through conjunctions are read, as anything below another operator (`NOT`, `OR`, ...)
-/// is no necessary condition by itself.
-fn pushed_constraints(
-    expr: &Arc<dyn PhysicalExpr>,
-) -> datafusion::common::Result<Constraints> {
-    if expr.is::<DynamicFilterPhysicalExpr>() {
-        return constraints_of(expr);
-    }
-    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
-        && *binary.op() == Operator::And
-    {
-        return Ok(
-            pushed_constraints(binary.left())?.and(pushed_constraints(binary.right())?)
-        );
-    }
-    Ok(Constraints::default())
-}
-
-/// Returns the dynamic filters inside `expr`, outermost first.
-fn dynamic_filters(expr: &Arc<dyn PhysicalExpr>) -> Vec<Arc<dyn PhysicalExpr>> {
-    let mut filters = Vec::new();
-    // The closure never fails.
-    let _ = expr.apply(|expr| {
-        if expr.is::<DynamicFilterPhysicalExpr>() {
-            filters.push(Arc::clone(expr));
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    filters
+    Ok(PushedFilters {
+        keeps,
+        residual: conjunction_opt(residuals),
+    })
 }
 
 /// A necessary condition on the values of one column.
@@ -455,11 +397,18 @@ mod tests {
         ])
     }
 
-    fn columns() -> HashMap<String, QuadColumn> {
-        HashMap::from([
-            ("subject".to_owned(), QuadColumn::S),
-            ("object".to_owned(), QuadColumn::O),
-        ])
+    /// A scan's outputs: `subject` and `object` (`other` is no output).
+    fn outputs() -> Vec<OutputColumn> {
+        [(QuadColumn::S, "subject"), (QuadColumn::O, "object")]
+            .map(|(column, name)| OutputColumn {
+                column,
+                name: name.to_owned(),
+            })
+            .to_vec()
+    }
+
+    fn read(filters: &[Arc<dyn PhysicalExpr>]) -> PushedFilters {
+        read_dynamic_filters(filters, &outputs()).unwrap()
     }
 
     fn c(name: &str) -> Arc<dyn PhysicalExpr> {
@@ -507,7 +456,7 @@ mod tests {
     }
 
     fn keeps(expr: Arc<dyn PhysicalExpr>) -> Vec<(QuadColumn, Keep)> {
-        keeps_from_dynamic_filters(&[dynamic(expr)], &columns()).unwrap()
+        read(&[dynamic(expr)]).keeps
     }
 
     fn case(branches: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
@@ -607,38 +556,26 @@ mod tests {
         ));
         let expr: Arc<dyn PhysicalExpr> = Arc::clone(&filter) as _;
         let filters = [expr];
-        assert_eq!(
-            keeps_from_dynamic_filters(&filters, &columns()).unwrap(),
-            vec![]
-        );
+        assert_eq!(read(&filters).keeps, vec![]);
         filter.update(is_in("subject", [3])).unwrap();
-        assert_eq!(
-            keeps_from_dynamic_filters(&filters, &columns()).unwrap(),
-            vec![(QuadColumn::S, Keep::set([3]))]
-        );
+        assert_eq!(read(&filters).keeps, vec![(QuadColumn::S, Keep::set([3]))]);
     }
 
     #[test]
     fn nested_dynamic_filters_are_not_conjuncts() {
         let inner = || dynamic(is_in("subject", [3]));
         let not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(inner()));
-        assert_eq!(
-            keeps_from_dynamic_filters(&[not], &columns()).unwrap(),
-            vec![]
-        );
+        assert_eq!(read(&[not]).keeps, vec![]);
         let or = bin(
             inner(),
             Operator::Or,
             bin(c("object"), Operator::Eq, int(1)),
         );
-        assert_eq!(
-            keeps_from_dynamic_filters(&[or], &columns()).unwrap(),
-            vec![]
-        );
+        assert_eq!(read(&[or]).keeps, vec![]);
         // A dynamic filter below a conjunction is still read.
         let conjunction = and(bin(c("object"), Operator::Eq, int(1)), inner());
         assert_eq!(
-            keeps_from_dynamic_filters(&[conjunction], &columns()).unwrap(),
+            read(&[conjunction]).keeps,
             vec![(QuadColumn::S, Keep::set([3]))]
         );
     }
@@ -676,13 +613,18 @@ mod tests {
     }
 
     #[test]
+    fn filters_without_a_hash_lookup_leave_no_residual() {
+        // Keeps express these filters; only a `hash_lookup` is left to check per batch.
+        let pushed = read(&[dynamic(and(within("subject", 1, 9), is_in("object", [3])))]);
+        assert_eq!(pushed.keeps.len(), 2);
+        assert!(pushed.residual.is_none());
+    }
+
+    #[test]
     fn ignores_static_filters() {
         let expr = bin(c("subject"), Operator::Eq, int(3));
         assert!(!contains_dynamic_filter(&expr));
-        assert_eq!(
-            keeps_from_dynamic_filters(&[expr], &columns()).unwrap(),
-            vec![]
-        );
+        assert_eq!(read(&[expr]).keeps, vec![]);
         assert!(contains_dynamic_filter(&dynamic(lit(true))));
     }
 

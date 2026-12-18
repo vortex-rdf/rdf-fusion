@@ -8,7 +8,8 @@ use std::num::NonZeroUsize;
 use vortex_rdf_core::{QuadColumn, TermCode, ViewStatistics};
 
 /// The fewest rows worth a partition of their own.
-pub(crate) const MIN_ROWS_PER_PARTITION: usize = 65_536;
+pub(crate) const MIN_ROWS_PER_PARTITION: NonZeroUsize =
+    NonZeroUsize::new(65_536).unwrap();
 
 /// The partitions of a scan of at most `rows` rows: one per `min_rows_per_partition` rows, at
 /// most `target_partitions` and at least one.
@@ -16,19 +17,21 @@ pub(crate) fn partition_count(
     target_partitions: usize,
     rows: usize,
     min_rows_per_partition: NonZeroUsize,
-) -> usize {
-    target_partitions
-        .min(rows.div_ceil(min_rows_per_partition.get()))
-        .max(1)
+) -> NonZeroUsize {
+    NonZeroUsize::new(target_partitions.min(rows.div_ceil(min_rows_per_partition.get())))
+        .unwrap_or(NonZeroUsize::MIN)
 }
 
 /// The statistics of one of `partitions` partitions of a scan with `statistics`: the row count
 /// and byte size divided (rounded up), still inexact. `Exact(0)` stays `Exact(0)`.
-pub(crate) fn partition_share(statistics: &Statistics, partitions: usize) -> Statistics {
+pub(crate) fn partition_share(
+    statistics: &Statistics,
+    partitions: NonZeroUsize,
+) -> Statistics {
     let share = |value: Precision<usize>| match value {
         Precision::Exact(0) => Precision::Exact(0),
         Precision::Exact(value) | Precision::Inexact(value) => {
-            Precision::Inexact(value.div_ceil(partitions.max(1)))
+            Precision::Inexact(value.div_ceil(partitions.get()))
         }
         Precision::Absent => Precision::Absent,
     };
@@ -96,25 +99,28 @@ fn id(code: TermCode) -> ScalarValue {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use futures::stream;
     use std::sync::Arc;
-    use vortex_rdf_core::{RowCountHint, SelectionKind};
+    use vortex_rdf_core::{LayoutStrategy, RowCountHint, VortexRdfStore};
 
+    /// Statistics with `rows` and `code_bounds`, the two fields `scan_statistics` reads. The
+    /// others are an empty store's, so the tests name no other field of `ViewStatistics`.
     fn view(
         rows: RowCountHint,
         code_bounds: [Option<(TermCode, TermCode)>; 4],
     ) -> ViewStatistics {
-        ViewStatistics {
-            rows,
-            sort_order: None,
-            code_bounds,
-            selection: SelectionKind::All,
-            served_component: None,
-            pending_filter: false,
-            tombstones: 0,
-            tail_rows: 0,
-            file_backed: false,
-            generation: 0,
-        }
+        let empty = tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(VortexRdfStore::from_quads(
+                stream::empty(),
+                LayoutStrategy::Dictionary,
+                vec![],
+            ))
+            .expect("an empty store builds");
+        let mut statistics = empty.view_statistics().expect("statistics");
+        statistics.rows = rows;
+        statistics.code_bounds = code_bounds;
+        statistics
     }
 
     fn inexact_id(code: i64) -> Precision<ScalarValue> {
