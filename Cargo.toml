@@ -156,6 +156,12 @@ rdf-fusion-sparql-parser = { version = "=0.4.0-dev", path = "lib/sparql-parser" 
 rdf-fusion = { version = "=0.4.0-dev", path = "lib/rdf-fusion" }
 rdf-fusion-web = { version = "=0.4.0-dev", path = "lib/web" }
 
+# vortex-rdf's `decode_terms_with` until a release has it:
+# https://github.com/vortex-rdf/vortex-rdf/issues/226
+# Then require that release for `vortex-rdf-core` above and drop this section.
+[patch.crates-io]
+vortex-rdf-core = { git = "https://github.com/vortex-rdf/vortex-rdf", rev = "25bda0674cc58582cb2e407d110890bc09762948" }
+
 [profile.dev]
 # TODO: Remove once DF join estimation does not overflow
 overflow-checks = false
