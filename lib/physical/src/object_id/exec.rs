@@ -1,8 +1,9 @@
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion::common::assert_eq_or_internal_err;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ColumnStatistics, Statistics, assert_eq_or_internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{
@@ -18,7 +19,8 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties, StatisticsArgs,
 };
 use futures::Stream;
 use futures::future::BoxFuture;
@@ -315,6 +317,48 @@ impl ExecutionPlan for DecodeObjectIdsExec {
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::Equal
     }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    /// Decoding keeps every row and maps each id to one term, so the row count, null counts and
+    /// distinct counts carry over. A decoded column's bounds and sizes are those of its ids, not
+    /// of its terms, so they are dropped.
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
+        let input = &input_stats[0];
+        let input_schema = self.input.schema();
+        let column_statistics = self
+            .projections
+            .iter()
+            .map(|projection| {
+                Ok(match projection {
+                    ObjectIdDecodingExecProjection::Column { source_column, .. } => {
+                        let src_idx = input_schema.index_of(source_column)?;
+                        input.column_statistics[src_idx].clone()
+                    }
+                    ObjectIdDecodingExecProjection::Decode { source_column, .. } => {
+                        let src_idx = input_schema.index_of(source_column)?;
+                        let ids = &input.column_statistics[src_idx];
+                        ColumnStatistics {
+                            null_count: ids.null_count,
+                            distinct_count: ids.distinct_count,
+                            ..ColumnStatistics::new_unknown()
+                        }
+                    }
+                })
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        Ok(Arc::new(Statistics {
+            num_rows: input.num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics,
+        }))
+    }
 }
 
 pub struct DecodingStream {
@@ -450,4 +494,93 @@ async fn decode_batch(
     drop(timer);
 
     RecordBatch::try_new(schema_captured, final_arrays).map_err(|e| e.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::UInt32Array;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::logical_expr::{Volatility, create_udf};
+    use datafusion::physical_plan::StatisticsContext;
+
+    /// Decodes `id` into `term` and keeps `other` as `kept`, over three rows.
+    fn decode_exec() -> Arc<DecodeObjectIdsExec> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt32, true),
+            Field::new("other", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![Some(1), None, Some(9)])),
+                Arc::new(UInt32Array::from(vec![4, 5, 6])),
+            ],
+        )
+        .unwrap();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap();
+        let decode = create_udf(
+            "decode",
+            vec![DataType::UInt32],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| unimplemented!("only planned")),
+        );
+        let projections = vec![
+            ObjectIdDecodingExecProjection::Decode {
+                source_column: "id".to_owned(),
+                target_column: "term".to_owned(),
+            },
+            ObjectIdDecodingExecProjection::Column {
+                source_column: "other".to_owned(),
+                target_column: "kept".to_owned(),
+            },
+        ];
+        Arc::new(
+            DecodeObjectIdsExec::try_new(input, projections, Arc::new(decode)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn forwards_the_input_row_count() {
+        let exec: Arc<dyn ExecutionPlan> = decode_exec();
+
+        let statistics = StatisticsContext::new()
+            .compute(exec.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+
+        assert_eq!(statistics.num_rows, Precision::Exact(3));
+    }
+
+    #[test]
+    fn drops_the_id_bounds_of_decoded_columns() {
+        let ids = |min: u32, max: u32| ColumnStatistics {
+            null_count: Precision::Exact(1),
+            min_value: Precision::Exact(ScalarValue::UInt32(Some(min))),
+            max_value: Precision::Exact(ScalarValue::UInt32(Some(max))),
+            distinct_count: Precision::Inexact(2),
+            ..ColumnStatistics::new_unknown()
+        };
+        let input = Statistics {
+            num_rows: Precision::Exact(3),
+            total_byte_size: Precision::Exact(24),
+            column_statistics: vec![ids(1, 9), ids(4, 6)],
+        };
+
+        let statistics = decode_exec()
+            .statistics_from_inputs(&[Arc::new(input)], &StatisticsArgs::new())
+            .unwrap();
+
+        assert_eq!(statistics.num_rows, Precision::Exact(3));
+        assert_eq!(statistics.total_byte_size, Precision::Absent);
+        let decoded = ColumnStatistics {
+            null_count: Precision::Exact(1),
+            distinct_count: Precision::Inexact(2),
+            ..ColumnStatistics::new_unknown()
+        };
+        assert_eq!(statistics.column_statistics, vec![decoded, ids(4, 6)]);
+    }
 }
