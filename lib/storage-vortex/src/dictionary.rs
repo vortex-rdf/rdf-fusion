@@ -127,7 +127,7 @@ impl VortexObjectIdDictionary {
         codes: &[TermCode],
     ) -> Result<(Vec<Arc<Term>>, Vec<usize>), VortexStorageError> {
         let mut distinct: Vec<TermCode> = Vec::new();
-        let mut slot_of: HashMap<TermCode, usize> = HashMap::new();
+        let mut slot_of: HashMap<TermCode, usize> = HashMap::with_capacity(codes.len());
         let slots: Vec<usize> = codes
             .iter()
             .map(|code| {
