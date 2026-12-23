@@ -27,6 +27,10 @@ async fn spiderman_server() -> TestServer {
         .await
         .expect("spiderman.ttl should load");
 
+    create_test_server(store)
+}
+
+fn create_test_server(store: Store) -> TestServer {
     TestServer::new(create_router(AppState {
         store: Arc::new(store),
         read_only: false,
@@ -194,5 +198,413 @@ async fn test_unsupported_accept_is_not_acceptable() {
     text/plain; charset=utf-8
 
     The accept header does not provide any accepted format like application/sparql-results+json or text/tsv.
+    ");
+}
+
+/// A server with one triple in each of the graphs `ex:a`, `ex:b`, and `ex:c`, and one in the default
+/// graph.
+async fn graphs_server() -> TestServer {
+    graphs_server_with_union_default_graph(false).await
+}
+
+async fn graphs_server_with_union_default_graph(union_default_graph: bool) -> TestServer {
+    let store = Store::new_in_memory();
+    store
+        .load_from_reader(
+            "
+            <http://example.org/in-default> <http://example.org/p> 1 .
+            <http://example.org/a> { <http://example.org/in-a> <http://example.org/p> 1 }
+            <http://example.org/b> { <http://example.org/in-b> <http://example.org/p> 1 }
+            <http://example.org/c> { <http://example.org/in-c> <http://example.org/p> 1 }
+            "
+            .as_bytes(),
+            RdfFileScanOptions::with_format(RdfFormat::TriG),
+        )
+        .await
+        .expect("The graphs should load");
+    TestServer::new(create_router(AppState {
+        store: Arc::new(store),
+        read_only: false,
+        union_default_graph,
+    }))
+}
+
+const SELECT_DEFAULT_GRAPH: &str = "SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?s";
+const SELECT_NAMED_GRAPHS: &str = "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?s";
+
+#[tokio::test]
+async fn test_default_graph_uri_selects_the_default_graph() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .add_query_param("default-graph-uri", "http://example.org/b")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    ");
+}
+
+#[tokio::test]
+async fn test_named_graph_uri_selects_the_named_graphs() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_NAMED_GRAPHS)
+        .add_query_param("named-graph-uri", "http://example.org/a")
+        .add_query_param("named-graph-uri", "http://example.org/b")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    ");
+}
+
+/// The parameters describe the entire dataset, so there are no named graphs in this request.
+#[tokio::test]
+async fn test_default_graph_uri_hides_all_named_graphs() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_NAMED_GRAPHS)
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    ");
+}
+
+#[tokio::test]
+async fn test_default_graph_uri_takes_precedence_over_from() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param(
+            "query",
+            "SELECT ?s FROM <http://example.org/c> WHERE { ?s ?p ?o }",
+        )
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    ");
+}
+
+#[tokio::test]
+async fn test_default_graph_uri_via_post() {
+    let server = graphs_server().await;
+
+    let response = server
+        .post(QUERY_PATH)
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .add_query_param("default-graph-uri", "http://example.org/b")
+        .bytes(SELECT_DEFAULT_GRAPH.into())
+        .content_type("application/sparql-query")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    ");
+}
+
+#[tokio::test]
+async fn test_default_graph_uri_via_form() {
+    let server = graphs_server().await;
+
+    let response = server
+        .post(QUERY_PATH)
+        .form(&[
+            ("query", SELECT_DEFAULT_GRAPH),
+            ("default-graph-uri", "http://example.org/a"),
+            ("default-graph-uri", "http://example.org/b"),
+        ])
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    ");
+}
+
+#[tokio::test]
+async fn test_invalid_default_graph_uri_is_bad_request() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("default-graph-uri", "not an IRI")
+        .expect_failure()
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    400 Bad Request
+    text/plain; charset=utf-8
+
+    Invalid IRI code point ' '
+    ");
+}
+
+#[tokio::test]
+async fn test_union_default_graph_queries_all_graphs() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("union-default-graph", "true")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    http://example.org/in-c
+    http://example.org/in-default
+    ");
+}
+
+/// Each triple pattern matches a triple of a different graph.
+#[tokio::test]
+async fn test_union_default_graph_joins_across_graphs() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param(
+            "query",
+            "PREFIX ex: <http://example.org/> \
+             SELECT ?o { ex:in-default ex:p ?o . ex:in-a ex:p ?o . ex:in-b ex:p ?o }",
+        )
+        .add_query_param("union-default-graph", "true")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    o
+    1
+    ");
+}
+
+#[tokio::test]
+async fn test_from_takes_precedence_over_union_default_graph() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param(
+            "query",
+            "SELECT ?s FROM <http://example.org/c> WHERE { ?s ?p ?o }",
+        )
+        .add_query_param("union-default-graph", "true")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-c
+    ");
+}
+
+#[tokio::test]
+async fn test_union_default_graph_via_post() {
+    let server = graphs_server().await;
+
+    let response = server
+        .post(QUERY_PATH)
+        .add_query_param("union-default-graph", "true")
+        .bytes(SELECT_DEFAULT_GRAPH.into())
+        .content_type("application/sparql-query")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    http://example.org/in-c
+    http://example.org/in-default
+    ");
+}
+
+#[tokio::test]
+async fn test_union_default_graph_via_form() {
+    let server = graphs_server().await;
+
+    let response = server
+        .post(QUERY_PATH)
+        .form(&[
+            ("query", SELECT_DEFAULT_GRAPH),
+            ("union-default-graph", "true"),
+        ])
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    http://example.org/in-c
+    http://example.org/in-default
+    ");
+}
+
+#[tokio::test]
+async fn test_union_default_graph_named_graphs_exclude_default() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_NAMED_GRAPHS)
+        .add_query_param("union-default-graph", "true")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    http://example.org/in-b
+    http://example.org/in-c
+    ");
+}
+
+#[tokio::test]
+async fn test_from_named_takes_precedence_over_union_default_graph() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param(
+            "query",
+            "SELECT ?s FROM NAMED <http://example.org/c> WHERE { ?s ?p ?o }",
+        )
+        .add_query_param("union-default-graph", "true")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    ");
+}
+
+#[tokio::test]
+async fn test_server_union_default_graph_overridden_by_default_graph_uri() {
+    let server = graphs_server_with_union_default_graph(true).await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-a
+    ");
+}
+
+#[tokio::test]
+async fn test_server_union_default_graph_disabled_by_query_param() {
+    let server = graphs_server_with_union_default_graph(true).await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("union-default-graph", "false")
+        .add_header("accept", "text/csv")
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    200 OK
+    text/csv; charset=utf-8
+
+    s
+    http://example.org/in-default
+    ");
+}
+
+#[tokio::test]
+async fn test_union_default_graph_and_default_graph_uri_conflict() {
+    let server = graphs_server().await;
+
+    let response = server
+        .get(QUERY_PATH)
+        .add_query_param("query", SELECT_DEFAULT_GRAPH)
+        .add_query_param("union-default-graph", "true")
+        .add_query_param("default-graph-uri", "http://example.org/a")
+        .expect_failure()
+        .await;
+
+    insta::assert_snapshot!(render(&response), @"
+    400 Bad Request
+    text/plain; charset=utf-8
+
+    default-graph-uri or named-graph-uri and union-default-graph should not be set at the same time
     ");
 }

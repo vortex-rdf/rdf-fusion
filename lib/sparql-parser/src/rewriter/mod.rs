@@ -8,6 +8,7 @@ pub use context::*;
 pub use expression::*;
 pub use graph_pattern::*;
 pub use query::*;
+use rdf_fusion_common::GraphName;
 use rdf_fusion_common::sparql::QueryDataset;
 pub use update::*;
 
@@ -70,7 +71,7 @@ fn create_query_dataset(
                         "Failed to resolve IRI: {e:?}"
                     ))
                 })?;
-                default.push(rdf_fusion_common::GraphName::NamedNode(resolved));
+                default.push(GraphName::NamedNode(resolved));
             }
             ast::GraphClause::Named(iri) => {
                 let resolved = rewriter_context.resolve_iri(iri).map_err(|e| {
@@ -82,10 +83,19 @@ fn create_query_dataset(
             }
         }
     }
-    let dataset = if default.is_empty() && named.is_empty() {
-        rewriter_context.dataset().clone()
-    } else {
-        QueryDataset::new(Some(default), Some(named))
+    let overrides = rewriter_context.dataset();
+    if default.is_empty() && named.is_empty() {
+        return Ok(overrides.clone());
+    }
+
+    // The SPARQL protocol requires that a dataset passed next to the query takes precedence.
+    // The store's default graph and the union of all graphs are only defaults of the caller.
+    let default = match overrides.default_graph_graphs() {
+        None | Some([GraphName::DefaultGraph]) => default,
+        Some(graphs) => graphs.to_vec(),
     };
-    Ok(dataset)
+    let named = overrides
+        .available_named_graphs()
+        .map_or(named, <[_]>::to_vec);
+    Ok(QueryDataset::new(Some(default), Some(named)))
 }
