@@ -8563,8 +8563,7 @@ dependencies = [
 [[package]]
 name = "vortex-rdf-core"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf31834a2bf6dfa12ae6eef8d8efee23d0a34da4a94af482752a101259158ef3"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=c2210cdb2437838ddbde5c8bdd78700e9b791c47#c2210cdb2437838ddbde5c8bdd78700e9b791c47"
 dependencies = [
  "async-trait",
  "futures",
@@ -8604,8 +8603,7 @@ dependencies = [
 [[package]]
 name = "vortex-rdf-encoded-search"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4746765cc657f525145815c9fe4f02dfd3ae2ffd2f9f623517c5b8249909dbd"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=c2210cdb2437838ddbde5c8bdd78700e9b791c47#c2210cdb2437838ddbde5c8bdd78700e9b791c47"
 dependencies = [
  "fastlanes",
  "self_cell",

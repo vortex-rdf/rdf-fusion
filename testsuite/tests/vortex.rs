@@ -181,7 +181,7 @@ async fn graphs_without_a_default_graph() {
 
 /// Counts of one pattern over `DEFAULT_ONLY_TRIG`, and whether the scan's statistics answer
 /// them without running it.
-const DEFAULT_ONLY_COUNTS: [(&str, bool); 4] = [
+const DEFAULT_ONLY_COUNTS: [(&str, bool); 6] = [
     ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", true),
     (
         "SELECT (COUNT(*) AS ?c) WHERE { ?s <http://ex/p> ?o }",
@@ -193,6 +193,16 @@ const DEFAULT_ONLY_COUNTS: [(&str, bool); 4] = [
     ),
     // The repeated variable is checked on the codes read.
     ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?s }", false),
+    // The view holds every quad with `ex:p`, whose distinct subjects the store counted.
+    (
+        "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s <http://ex/p> ?o }",
+        true,
+    ),
+    // It holds only some of them: their count bounds the view's.
+    (
+        "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s <http://ex/p> <http://ex/c> }",
+        false,
+    ),
 ];
 
 /// Counts over `DATA_TRIG`, as `DEFAULT_ONLY_COUNTS`.

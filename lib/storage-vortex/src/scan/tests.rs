@@ -393,6 +393,49 @@ async fn rows_dropped_from_the_view_make_the_count_a_bound() {
     }
 }
 
+/// The distinct counts the scan `plan` reports, one per output column.
+fn distinct_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<Precision<usize>> {
+    StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .expect("statistics")
+        .column_statistics
+        .iter()
+        .map(|column| column.distinct_count)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_bound_predicate_reports_its_distinct_subjects_and_objects() {
+    for kind in FIXTURE_STORES {
+        let generated = Fixture::from_nquads(
+            &generated_nquads(10_000),
+            kind,
+            vec![IndexType::SecondaryByCopy],
+        )
+        .await;
+        // p0's 3,334 quads have as many subjects and 100 objects.
+        let p0 = generated
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+        assert_eq!(
+            distinct_counts(&p0),
+            [Precision::Exact(3_334), Precision::Exact(100)],
+            "{kind:?}"
+        );
+        // 34 of them have the object o3: at most as many subjects.
+        let o3 = generated
+            .scan(
+                &default_graph("?s", "<http://ex/p0>", "<http://ex/o3>"),
+                None,
+            )
+            .await;
+        assert_eq!(distinct_counts(&o3), [Precision::Inexact(34)], "{kind:?}");
+        // Without a bound predicate, nothing is known.
+        let all = generated.scan(&default_graph("?s", "?p", "?o"), None).await;
+        assert_eq!(distinct_counts(&all), [Precision::Absent; 3], "{kind:?}");
+    }
+}
+
 #[tokio::test]
 async fn explain_shows_the_access_path_and_the_pushdowns() {
     for kind in FIXTURE_STORES {

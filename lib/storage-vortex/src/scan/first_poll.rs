@@ -146,12 +146,18 @@ fn covers_bounds(keep: &Keep, bounds: Option<(TermCode, TermCode)>) -> bool {
 }
 
 /// The output of `future`, adding the time until it is there to `wait`.
-async fn waited<T>(
+///
+/// `future` is boxed: vortex-rdf's view futures take about 10 KB, past the workspace's
+/// `future-size-threshold`, and would otherwise be part of the scan's own future.
+fn waited<T>(
     wait: &Time,
     future: impl Future<Output = vortex_rdf_core::Result<T>>,
-) -> DFResult<T> {
-    let asked = Instant::now();
-    let output = future.await;
-    wait.add_elapsed(asked);
-    output.map_err(vortex_error)
+) -> impl Future<Output = DFResult<T>> {
+    let future = Box::pin(future);
+    async move {
+        let asked = Instant::now();
+        let output = future.await;
+        wait.add_elapsed(asked);
+        output.map_err(vortex_error)
+    }
 }
