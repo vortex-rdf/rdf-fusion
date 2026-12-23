@@ -59,9 +59,12 @@ pub(crate) fn partition_share(
 ///
 /// Each `Int64` id takes 8 bytes. A column's min and max ids are the view's code bounds for the
 /// column, when known, and its distinct count is the view's (a view whose match bound a predicate
-/// knows its subjects' and objects'): exact when vortex-rdf knows it exactly and the scan emits
-/// the whole view, as for the row count. DataFusion estimates joins with it, so a non-unique join
+/// knows its subjects' and objects'). DataFusion estimates joins with it, so a non-unique join
 /// key, such as an `rdf:type` object, no longer counts as unique.
+///
+/// The distinct count is never exact, even when vortex-rdf knows it exactly: DataFusion's joins
+/// pass an exact one on although they drop rows, and a `COUNT(DISTINCT ?x)` over the join would
+/// be answered with it.
 pub(crate) fn scan_statistics(
     stats: &ViewStatistics,
     schema: &SchemaRef,
@@ -95,10 +98,7 @@ pub(crate) fn scan_statistics(
             column.max_value = Precision::Inexact(id(max));
         }
         if let Some(distinct) = stats.distinct_counts[output.column as usize] {
-            column.distinct_count = match distinct.exact {
-                Some(values) if whole_view => Precision::Exact(values),
-                _ => Precision::Inexact(distinct.upper_bound),
-            };
+            column.distinct_count = Precision::Inexact(distinct.upper_bound);
         }
     }
     statistics
@@ -219,16 +219,13 @@ mod tests {
     }
 
     #[test]
-    fn distinct_counts_are_exact_as_the_row_count_is() {
-        assert_eq!(
-            distinct_counts(DistinctCountHint::exact(3), true),
-            [Precision::Exact(3), Precision::Absent]
-        );
-        // The scan drops rows from its view, and maybe values with them.
-        assert_eq!(
-            distinct_counts(DistinctCountHint::exact(3), false),
-            [Precision::Inexact(3), Precision::Absent]
-        );
+    fn distinct_counts_are_never_exact() {
+        for whole_view in [true, false] {
+            assert_eq!(
+                distinct_counts(DistinctCountHint::exact(3), whole_view),
+                [Precision::Inexact(3), Precision::Absent]
+            );
+        }
         assert_eq!(
             distinct_counts(DistinctCountHint::at_most(4), true),
             [Precision::Inexact(4), Precision::Absent]

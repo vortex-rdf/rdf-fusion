@@ -419,7 +419,7 @@ async fn a_bound_predicate_reports_its_distinct_subjects_and_objects() {
             .await;
         assert_eq!(
             distinct_counts(&p0),
-            [Precision::Exact(3_334), Precision::Exact(100)],
+            [Precision::Inexact(3_334), Precision::Inexact(100)],
             "{kind:?}"
         );
         // 34 of them have the object o3: at most as many subjects.
