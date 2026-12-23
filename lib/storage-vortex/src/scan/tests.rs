@@ -25,7 +25,7 @@ use rdf_fusion_common::{
 };
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use vortex_rdf_core::{IndexType, QuadColumn};
+use vortex_rdf_core::IndexType;
 
 const A: &str = "<http://ex/a>";
 const B: &str = "<http://ex/b>";
@@ -560,21 +560,15 @@ fn between(column: &Arc<dyn PhysicalExpr>, lo: i64, hi: i64) -> Arc<dyn Physical
 }
 
 #[tokio::test]
-async fn range_keeps_are_measured_and_covering_ones_skipped() {
+async fn range_keeps_are_measured() {
     let fixture = generated().await;
     let plan = fixture
         .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
         .await;
     let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
     let unfiltered = fixture.rows(Arc::clone(&plan)).await;
-    // vortex-rdf knows a column's bounds only for pushed-down equalities, so set a (true)
-    // bound for the subjects: every code.
-    let mut bounded = scan_of(&plan).clone();
-    bounded.view_statistics.code_bounds[QuadColumn::S as usize] =
-        Some((0, i64::MAX as u64));
-    let plan: Arc<dyn ExecutionPlan> = Arc::new(bounded);
 
-    // A range inside the subjects' codes prunes: it is applied and its width recorded.
+    // A range inside the subjects' codes prunes, and its width is recorded.
     let (lo, hi) = (
         fixture.code("<http://ex/s3>").await as i64,
         fixture.code("<http://ex/s6>").await as i64,
@@ -589,13 +583,12 @@ async fn range_keeps_are_measured_and_covering_ones_skipped() {
     let narrowed_rows = fixture.rows(Arc::clone(&narrowed)).await;
     assert!(narrowed_rows.len() < unfiltered.len());
     assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
-    assert_eq!(metric(&narrowed, "keeps_skipped"), Some(0));
     assert_eq!(
         metric(&narrowed, "keep_range_codes"),
         Some((hi - lo + 1) as usize)
     );
 
-    // A range holding every code of the column prunes nothing: it is skipped.
+    // A range holding every code of the column keeps every row.
     let covering = pushed(
         &plan,
         vec![dynamic(
@@ -604,9 +597,7 @@ async fn range_keeps_are_measured_and_covering_ones_skipped() {
         )],
     );
     assert_eq!(fixture.rows(Arc::clone(&covering)).await, unfiltered);
-    assert_eq!(metric(&covering, "keeps_applied"), Some(0));
-    assert_eq!(metric(&covering, "keeps_skipped"), Some(1));
-    assert_eq!(metric(&covering, "keep_range_codes"), Some(0));
+    assert_eq!(metric(&covering, "keeps_applied"), Some(1));
 }
 
 #[tokio::test]

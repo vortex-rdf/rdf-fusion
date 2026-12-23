@@ -212,7 +212,6 @@ impl VortexQuadScanExec {
             dynamic_filters: self.dynamic_filters.clone(),
             fetch: self.fetch,
             partitions: self.partitions,
-            code_bounds: self.view_statistics.code_bounds,
             metrics: FirstPollMetrics::new(&self.metrics, partition, vortex_wait),
         }
     }
