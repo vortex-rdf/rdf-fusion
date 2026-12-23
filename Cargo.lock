@@ -8562,8 +8562,8 @@ dependencies = [
 
 [[package]]
 name = "vortex-rdf-core"
-version = "0.16.0"
-source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=c2210cdb2437838ddbde5c8bdd78700e9b791c47#c2210cdb2437838ddbde5c8bdd78700e9b791c47"
+version = "0.17.0"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=4d1fc5803c06a7ef07001dcd607b867088ea3fd1#4d1fc5803c06a7ef07001dcd607b867088ea3fd1"
 dependencies = [
  "async-trait",
  "futures",
@@ -8602,8 +8602,8 @@ dependencies = [
 
 [[package]]
 name = "vortex-rdf-encoded-search"
-version = "0.16.0"
-source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=c2210cdb2437838ddbde5c8bdd78700e9b791c47#c2210cdb2437838ddbde5c8bdd78700e9b791c47"
+version = "0.17.0"
+source = "git+https://github.com/vortex-rdf/vortex-rdf?rev=4d1fc5803c06a7ef07001dcd607b867088ea3fd1#4d1fc5803c06a7ef07001dcd607b867088ea3fd1"
 dependencies = [
  "fastlanes",
  "self_cell",
@@ -9394,7 +9394,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
 ]
