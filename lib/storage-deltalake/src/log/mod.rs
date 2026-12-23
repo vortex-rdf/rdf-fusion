@@ -5,7 +5,6 @@ mod changeset_manager;
 mod compute_log_changes;
 mod operation_log_file;
 mod operations_changeset_stream;
-mod operations_log_stream;
 
 pub(crate) use changeset::*;
 pub(crate) use changeset_eager::*;
@@ -145,16 +144,18 @@ impl DeltaStorageLogOperation {
         }
     }
 
-    /// Returns the operation from its stored value. Returns [`None`] if the value is not a valid
-    /// operation.
-    pub fn from_stored(value: i8) -> Option<Self> {
+    /// Returns the operation from its stored value or an error if the value is not a valid operation
+    /// (e.g., because a newer version has written the log).
+    pub fn try_from_stored(value: i8) -> Result<Self, DeltaQuadsStorageError> {
         match value {
-            10 => Some(DeltaStorageLogOperation::DropGraph),
-            11 => Some(DeltaStorageLogOperation::ClearGraph),
-            12 => Some(DeltaStorageLogOperation::CreateGraph),
-            20 => Some(DeltaStorageLogOperation::RemoveQuad),
-            21 => Some(DeltaStorageLogOperation::InsertQuad),
-            _ => None,
+            10 => Ok(DeltaStorageLogOperation::DropGraph),
+            11 => Ok(DeltaStorageLogOperation::ClearGraph),
+            12 => Ok(DeltaStorageLogOperation::CreateGraph),
+            20 => Ok(DeltaStorageLogOperation::RemoveQuad),
+            21 => Ok(DeltaStorageLogOperation::InsertQuad),
+            _ => Err(DeltaQuadsStorageError::Corruption(format!(
+                "Unknown operation in the log: {value}"
+            ))),
         }
     }
 
@@ -352,7 +353,7 @@ impl DeltaQuadsStorageLog {
         let current_plan = create_changeset_plan(state, cdf_scan)?;
 
         let stream = execute_stream(current_plan, state.task_ctx())?;
-        let stream = OperationsChangesetStream::try_new(stream);
+        let stream = OperationsChangesetStream::try_new(stream)?;
         let changeset = Arc::new(
             EagerChangeset::partition_operations(state, version_range, stream).await?,
         );
@@ -375,7 +376,9 @@ impl DeltaQuadsStorageLog {
 
             let mut added_files = Vec::new();
 
-            for version in start..=end {
+            // `version_range` represents the half-open interval (start, end]: version `start`
+            // is already reflected in the base snapshot.
+            for version in (start + 1)..=end {
                 let commit_bytes = log_store
                     .read_commit_entry(version)
                     .await
@@ -790,6 +793,51 @@ mod tests {
 
         // Verify they are different
         assert!(!Arc::ptr_eq(&result1, &result2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compute_changeset_excludes_starting_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = create_session();
+        let storage = create_storage().await;
+
+        // Version 1: Add A
+        let transaction = storage.begin_transaction(&session.state()).await.unwrap();
+        let a_quads = create_plain_term_quads_with_postfix(&session, "A");
+        transaction.insert(a_quads).await?;
+        transaction.commit().await?;
+
+        // Version 2: Add B
+        let transaction = storage.begin_transaction(&session.state()).await.unwrap();
+        let b_quads = create_plain_term_quads_with_postfix(&session, "B");
+        transaction.insert(b_quads).await?;
+        transaction.commit().await?;
+
+        // Half-open range (1, 2] must only include version 2 (B), not version 1 (A).
+        let range = DeltaStorageLogVersionRange(1, 2);
+        let changeset = storage
+            .log()
+            .compute_changeset(&session.state(), range)
+            .await?;
+
+        let plan = changeset
+            .added_quads(&ChangesetContext::default(), &session.state())
+            .await?
+            .expect("Added quads should not be empty");
+        let batches = collect(plan, session.state().task_ctx()).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 1);
+
+        let formatted = pretty_format_batches(&batches)?.to_string();
+        assert!(
+            formatted.contains("B"),
+            "expected B in changeset: {formatted}"
+        );
+        assert!(
+            !formatted.contains("A"),
+            "version 1 (A) leaked into (1, 2]: {formatted}"
+        );
         Ok(())
     }
 

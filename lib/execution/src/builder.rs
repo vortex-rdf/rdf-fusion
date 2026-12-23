@@ -59,7 +59,7 @@ impl RdfFusionContextBuilder {
     /// Sets the DataFusion [`SessionConfig`] for this RDF Fusion instance.
     pub fn with_single_partition_session_config(self) -> Self {
         let mut session_config = SessionConfig::new()
-            .with_batch_size(8192)
+            .with_batch_size(DEFAULT_BATCH_SIZE)
             .with_target_partitions(1);
         apply_rdf_fusion_parquet_defaults(&mut session_config);
         let options = session_config.options_mut();
@@ -73,7 +73,8 @@ impl RdfFusionContextBuilder {
     }
 
     /// Sets the [`RuntimeEnv`] for this RDF Fusion instance. This can be used to limit the amount
-    /// of memory used by the instance.
+    /// of memory used by the instance. Use [`default_runtime_env_builder`] as a starting point to
+    /// keep RDF Fusion's defaults.
     pub fn with_runtime_env(mut self, query_runtime: Option<Arc<RuntimeEnv>>) -> Self {
         self.query_runtime = query_runtime;
         self
@@ -231,6 +232,9 @@ const HASH_JOIN_INLIST_PUSHDOWN_MAX_SIZE: usize = 1024 * 1024;
 pub fn session_config_from_env_for_rdf_fusion() -> DFResult<SessionConfig> {
     let mut session_config = SessionConfig::from_env()?;
 
+    if std::env::var("DATAFUSION_EXECUTION_BATCH_SIZE").is_err() {
+        session_config = session_config.with_batch_size(DEFAULT_BATCH_SIZE);
+    }
     // The BGP planner orders the joins (and chooses their build sides) itself. Swapping the
     // inputs of joins based on DataFusion's statistics is disabled by default.
     if std::env::var("DATAFUSION_OPTIMIZER_JOIN_REORDERING").is_err() {
@@ -290,11 +294,22 @@ pub fn default_metadata_cache_limit() -> usize {
 ///
 /// Compared to DataFusion's defaults, the metadata cache is larger (see
 /// [`default_metadata_cache_limit`]), such that the metadata of large graphs stays cached.
+/// Furthermore, on Unix, local files are read with the [`OsPageCacheObjectStore`].
+///
+/// [`OsPageCacheObjectStore`]: rdf_fusion_storage::os_page_cache::OsPageCacheObjectStore
 pub fn default_runtime_env_builder() -> RuntimeEnvBuilder {
-    RuntimeEnvBuilder::new().with_cache_manager(
+    let builder = RuntimeEnvBuilder::new().with_cache_manager(
         CacheManagerConfig::default()
             .with_metadata_cache_limit(default_metadata_cache_limit()),
-    )
+    );
+
+    #[cfg(unix)]
+    builder.object_store_registry.register_store(
+        &Url::parse("file:///").expect("Valid URL"),
+        Arc::new(rdf_fusion_storage::os_page_cache::OsPageCacheObjectStore::default()),
+    );
+
+    builder
 }
 
 /// The default number of rows of a data page in Parquet files.
@@ -304,6 +319,12 @@ pub fn default_runtime_env_builder() -> RuntimeEnvBuilder {
 /// the default metadata cache of machines with 8 GiB of memory or more. Compared to pages of 1024
 /// rows, the point lookups of BSBM Explore (10k products) need about 40% more instructions.
 pub const DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT: usize = 4 * 1024;
+
+/// The default target batch size for query execution.
+///
+/// Matches [`DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT`] (`4096`) so Parquet scans align with data page
+/// boundaries, which is important for effective predicate caching.
+pub const DEFAULT_BATCH_SIZE: usize = DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT;
 
 /// The default number of rows of a row group in Parquet files.
 pub const DEFAULT_MAX_ROW_GROUP_SIZE: usize = 256 * 1024;
@@ -382,5 +403,20 @@ mod tests {
             from_env.options().execution.parquet.max_in_list_size,
             DEFAULT_MAX_IN_LIST_SIZE
         );
+    }
+
+    #[test]
+    fn default_batch_size_is_applied_to_both_session_configs() {
+        let single = RdfFusionContextBuilder::default()
+            .build()
+            .expect("builds default context");
+        assert_eq!(
+            single.session_context().copied_config().batch_size(),
+            DEFAULT_BATCH_SIZE
+        );
+
+        let from_env = session_config_from_env_for_rdf_fusion()
+            .expect("builds session config from env");
+        assert_eq!(from_env.batch_size(), DEFAULT_BATCH_SIZE);
     }
 }
