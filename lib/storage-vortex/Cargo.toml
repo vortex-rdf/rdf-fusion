@@ -20,7 +20,6 @@ rdf-fusion-extensions.workspace = true
 rdf-fusion-logical.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-rdf-core.workspace = true
 
 [dev-dependencies]
