@@ -172,6 +172,21 @@ impl DecodeObjectIdsExec {
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
+
+    /// The plan that produces the object ids.
+    pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.input
+    }
+
+    /// The input column that the output column `index` retains, or `None` if it is decoded.
+    pub fn retained_input_column(&self, index: usize) -> Option<usize> {
+        match &self.projections[index] {
+            ObjectIdDecodingExecProjection::Column { source_column, .. } => {
+                self.input.schema().index_of(source_column).ok()
+            }
+            ObjectIdDecodingExecProjection::Decode { .. } => None,
+        }
+    }
 }
 
 impl DisplayAs for DecodeObjectIdsExec {
