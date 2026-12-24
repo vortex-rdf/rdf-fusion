@@ -28,10 +28,10 @@
 //! - the constants of the pattern, and the active graphs, as matches (index-served when the store
 //!   has the index);
 //! - the dynamic filters of hash joins, as keeps on the join columns (sets, or ranges), at the
-//!   first poll; a range that holds all codes of its column is skipped, and vortex-rdf serves a
-//!   keep on an index-served view through the index (a search of its run, or the kept subjects
-//!   located in the subject-sorted base). A join's `hash_lookup`, which no keep expresses, is
-//!   checked on each batch instead;
+//!   first poll; vortex-rdf drops a keep that holds all codes of its column, and serves a keep on
+//!   an index-served view through the index (a search of its run, or the kept subjects located in
+//!   the subject-sorted base). A join's `hash_lookup`, which no keep expresses, is checked on each
+//!   batch instead;
 //! - a `LIMIT`, as a window over the view, when no repeated variable or `hash_lookup` needs a
 //!   check on the batches;
 //! - partitioning: contiguous pieces of the view, in the view's order.

@@ -171,11 +171,7 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
     }
 
     async fn len(&self, _state: &SessionState) -> Result<usize, StorageError> {
-        let rows = self
-            .store
-            .view_statistics()
-            .map_err(VortexStorageError::from)?
-            .rows;
+        let rows = self.store.view_statistics().rows;
         Ok(rows.exact.unwrap_or(rows.upper_bound))
     }
 }

@@ -23,7 +23,8 @@ pub(crate) fn partition_count(
 }
 
 /// The statistics of one of `partitions` partitions of a scan with `statistics`: the row count
-/// and byte size divided (rounded up), still inexact. `Exact(0)` stays `Exact(0)`.
+/// and byte size divided (rounded up), still inexact. `Exact(0)` stays `Exact(0)`. A column's
+/// distinct count becomes a bound, at most the partition's rows.
 pub(crate) fn partition_share(
     statistics: &Statistics,
     partitions: NonZeroUsize,
@@ -38,6 +39,10 @@ pub(crate) fn partition_share(
     let mut statistics = statistics.clone();
     statistics.num_rows = share(statistics.num_rows);
     statistics.total_byte_size = share(statistics.total_byte_size);
+    for column in &mut statistics.column_statistics {
+        column.distinct_count =
+            column.distinct_count.to_inexact().min(&statistics.num_rows);
+    }
     statistics
 }
 
@@ -53,7 +58,13 @@ pub(crate) fn partition_share(
 /// null count of 0, which lets `COUNT(?x)` be answered from the statistics too.
 ///
 /// Each `Int64` id takes 8 bytes. A column's min and max ids are the view's code bounds for the
-/// column, when known.
+/// column, when known, and its distinct count is the view's (a view whose match bound a predicate
+/// knows its subjects' and objects'). DataFusion estimates joins with it, so a non-unique join
+/// key, such as an `rdf:type` object, no longer counts as unique.
+///
+/// The distinct count is never exact, even when vortex-rdf knows it exactly: DataFusion's joins
+/// pass an exact one on although they drop rows, and a `COUNT(DISTINCT ?x)` over the join would
+/// be answered with it.
 pub(crate) fn scan_statistics(
     stats: &ViewStatistics,
     schema: &SchemaRef,
@@ -86,6 +97,9 @@ pub(crate) fn scan_statistics(
             column.min_value = Precision::Inexact(id(min));
             column.max_value = Precision::Inexact(id(max));
         }
+        if let Some(distinct) = stats.distinct_counts[output.column as usize] {
+            column.distinct_count = Precision::Inexact(distinct.upper_bound);
+        }
     }
     statistics
 }
@@ -101,10 +115,12 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use futures::stream;
     use std::sync::Arc;
-    use vortex_rdf_core::{LayoutStrategy, RowCountHint, VortexRdfStore};
+    use vortex_rdf_core::{
+        DistinctCountHint, LayoutStrategy, RowCountHint, VortexRdfStore,
+    };
 
-    /// Statistics with `rows` and `code_bounds`, the two fields `scan_statistics` reads. The
-    /// others are an empty store's, so the tests name no other field of `ViewStatistics`.
+    /// Statistics with `rows` and `code_bounds`. The others are an empty store's, which has no
+    /// distinct counts: the tests that need some set them.
     fn view(
         rows: RowCountHint,
         code_bounds: [Option<(TermCode, TermCode)>; 4],
@@ -117,7 +133,7 @@ mod tests {
                 vec![],
             ))
             .expect("an empty store builds");
-        let mut statistics = empty.view_statistics().expect("statistics");
+        let mut statistics = empty.view_statistics();
         statistics.rows = rows;
         statistics.code_bounds = code_bounds;
         statistics
@@ -187,6 +203,48 @@ mod tests {
         assert_eq!(rows(RowCountHint::at_most(7), true), Precision::Inexact(7));
         // Nothing comes out of an empty view.
         assert_eq!(rows(RowCountHint::at_most(0), false), Precision::Exact(0));
+    }
+
+    /// The distinct counts of the scan's `o` and `g` columns, for a view of 5 rows (exactly) whose
+    /// objects take `objects` values.
+    fn distinct_counts(
+        objects: DistinctCountHint,
+        whole_view: bool,
+    ) -> [Precision<usize>; 2] {
+        let (schema, outputs) = object_and_graph();
+        let mut stats = view(RowCountHint::exact(5), BOUNDS);
+        stats.distinct_counts[QuadColumn::O as usize] = Some(objects);
+        let statistics = scan_statistics(&stats, &schema, &outputs, whole_view);
+        [0, 1].map(|column| statistics.column_statistics[column].distinct_count)
+    }
+
+    #[test]
+    fn distinct_counts_are_never_exact() {
+        for whole_view in [true, false] {
+            assert_eq!(
+                distinct_counts(DistinctCountHint::exact(3), whole_view),
+                [Precision::Inexact(3), Precision::Absent]
+            );
+        }
+        assert_eq!(
+            distinct_counts(DistinctCountHint::at_most(4), true),
+            [Precision::Inexact(4), Precision::Absent]
+        );
+    }
+
+    #[test]
+    fn a_partition_holds_at_most_its_rows_in_distinct_values() {
+        let (schema, outputs) = object_and_graph();
+        let mut stats = view(RowCountHint::exact(5), BOUNDS);
+        stats.distinct_counts[QuadColumn::O as usize] = Some(DistinctCountHint::exact(4));
+        let whole = scan_statistics(&stats, &schema, &outputs, true);
+        let distinct = |partitions| {
+            partition_share(&whole, NonZeroUsize::new(partitions).expect("partitions"))
+                .column_statistics[0]
+                .distinct_count
+        };
+        assert_eq!(distinct(1), Precision::Inexact(4));
+        assert_eq!(distinct(2), Precision::Inexact(3));
     }
 
     #[test]

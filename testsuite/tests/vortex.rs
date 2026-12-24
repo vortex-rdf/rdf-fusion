@@ -181,7 +181,7 @@ async fn graphs_without_a_default_graph() {
 
 /// Counts of one pattern over `DEFAULT_ONLY_TRIG`, and whether the scan's statistics answer
 /// them without running it.
-const DEFAULT_ONLY_COUNTS: [(&str, bool); 4] = [
+const DEFAULT_ONLY_COUNTS: [(&str, bool); 7] = [
     ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", true),
     (
         "SELECT (COUNT(*) AS ?c) WHERE { ?s <http://ex/p> ?o }",
@@ -193,6 +193,21 @@ const DEFAULT_ONLY_COUNTS: [(&str, bool); 4] = [
     ),
     // The repeated variable is checked on the codes read.
     ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?s }", false),
+    // The store counted the distinct subjects of `ex:p`, but the scan reports an estimate:
+    // DataFusion's joins would pass an exact count on, as in the last query.
+    (
+        "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s <http://ex/p> ?o }",
+        false,
+    ),
+    (
+        "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s <http://ex/p> <http://ex/c> }",
+        false,
+    ),
+    // The join drops one of the two subjects of `ex:p`.
+    (
+        "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s <http://ex/p> ?o . ?o <http://ex/q> ?x }",
+        false,
+    ),
 ];
 
 /// Counts over `DATA_TRIG`, as `DEFAULT_ONLY_COUNTS`.

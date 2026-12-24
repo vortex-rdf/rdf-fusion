@@ -128,7 +128,7 @@ impl VortexQuadScanExec {
                 .eq(resolved.outputs.iter().map(|output| output.name.as_str())),
             "the schema has one field per output column, named after its variable"
         );
-        let view_statistics = view.view_statistics()?;
+        let view_statistics = view.view_statistics();
         let partitions = partition_count(
             options.target_partitions,
             view_statistics.rows.upper_bound,
@@ -212,7 +212,6 @@ impl VortexQuadScanExec {
             dynamic_filters: self.dynamic_filters.clone(),
             fetch: self.fetch,
             partitions: self.partitions,
-            code_bounds: self.view_statistics.code_bounds,
             metrics: FirstPollMetrics::new(&self.metrics, partition, vortex_wait),
         }
     }

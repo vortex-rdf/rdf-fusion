@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
 use datafusion::common::ScalarValue;
 use foldhash::{HashMap, HashMapExt};
-use rdf_fusion_common::{BlankNode, GraphNameRef, Literal, NamedNode, Term, TermRef};
+use rdf_fusion_common::{GraphNameRef, Term, TermRef};
 use rdf_fusion_encoding::object_id::{
     ObjectIdDataType, ObjectIdDictionary, ObjectIdDictionaryError,
 };
@@ -14,9 +14,7 @@ use rdf_fusion_encoding::plain_term::{
 };
 use rdf_fusion_encoding::typed_family::{TypedFamilyArray, TypedFamilyEncodingRef};
 use rdf_fusion_encoding::{EncodingArray, TermEncoding};
-use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
-use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use vortex_rdf_core::{DictReader, TermCode};
 
@@ -154,35 +152,16 @@ impl VortexObjectIdDictionary {
         }
 
         if !miss_codes.is_empty() {
+            // Every position is visited, with `None` only for a code past the
+            // dictionary's end.
             let mut decoded: Vec<Option<Arc<Term>>> = vec![None; miss_codes.len()];
-            let mut failure: Option<VortexStorageError> = None;
             self.reader
-                .decode_many_with(&miss_codes, |i, spelling| {
-                    if failure.is_some() {
-                        return;
-                    }
-                    match spelling {
-                        None => {
-                            failure = Some(VortexStorageError::UnknownCode(miss_codes[i]))
-                        }
-                        Some(spelling) => match parse_stored_term(spelling) {
-                            Ok(term) => decoded[i] = Some(Arc::new(term)),
-                            Err(err) => failure = Some(err),
-                        },
-                    }
-                })
+                .decode_terms_with(&miss_codes, |i, term| decoded[i] = term.map(Arc::new))
                 .await?;
-            if let Some(failure) = failure {
-                return Err(failure);
-            }
-
             let decoded: Vec<Arc<Term>> = decoded
                 .into_iter()
-                .map(|term| {
-                    term.ok_or(VortexStorageError::Corrupt(
-                        "vortex-rdf skipped a code of the decode callback",
-                    ))
-                })
+                .zip(&miss_codes)
+                .map(|(term, &code)| term.ok_or(VortexStorageError::UnknownCode(code)))
                 .collect::<Result<Vec<_>, _>>()?;
 
             for (&slot, term) in miss_slots.iter().zip(&decoded) {
@@ -212,125 +191,6 @@ impl VortexObjectIdDictionary {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((terms, slots))
     }
-}
-
-/// Parses a stored N-Triples term spelling from vortex-rdf's dictionary without
-/// re-validating IRIs, blank node identifiers, or language tags (which were
-/// validated when the store was built). Falls back to [`Term::from_str`] for
-/// unexpected or malformed spellings.
-fn parse_stored_term(spelling: &str) -> Result<Term, VortexStorageError> {
-    let bytes = spelling.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'<' && bytes[bytes.len() - 1] == b'>' {
-        return Ok(Term::NamedNode(NamedNode::new_unchecked(
-            &spelling[1..spelling.len() - 1],
-        )));
-    }
-    if let Some(id) = spelling.strip_prefix("_:")
-        && !id.is_empty()
-    {
-        return Ok(Term::BlankNode(BlankNode::new_unchecked(id)));
-    }
-    if let Some(term) = parse_stored_literal(spelling) {
-        return Ok(term);
-    }
-    Term::from_str(spelling).map_err(|e| VortexStorageError::InvalidSpelling {
-        spelling: spelling.to_owned(),
-        message: e.to_string(),
-    })
-}
-
-fn parse_stored_literal(spelling: &str) -> Option<Term> {
-    let end = closing_quote(spelling)?;
-    let raw = &spelling[1..end];
-    let rest = &spelling[end + 1..];
-    let value = unescape_stored_literal(raw)?;
-    if rest.is_empty() {
-        return Some(Term::Literal(Literal::new_simple_literal(value)));
-    }
-    if let Some(dt) = rest.strip_prefix("^^<").and_then(|s| s.strip_suffix('>')) {
-        return Some(Term::Literal(Literal::new_typed_literal(
-            value,
-            NamedNode::new_unchecked(dt),
-        )));
-    }
-    if let Some(lang) = rest.strip_prefix('@')
-        && !lang.is_empty()
-    {
-        let lang: Cow<'_, str> = if lang.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(lang.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(lang)
-        };
-        return Some(Term::Literal(
-            Literal::new_language_tagged_literal_unchecked(value, lang),
-        ));
-    }
-    None
-}
-
-/// Byte offset of the closing `"` of an N-Triples literal, respecting `\` escapes.
-fn closing_quote(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    if b.first() != Some(&b'"') {
-        return None;
-    }
-    let mut from = 1;
-    loop {
-        let rel = b[from..].iter().position(|&c| c == b'"')?;
-        let quote = from + rel;
-        let mut run = quote;
-        while run > 1 && b[run - 1] == b'\\' {
-            run -= 1;
-        }
-        if (quote - run).is_multiple_of(2) {
-            return Some(quote);
-        }
-        from = quote + 1;
-    }
-}
-
-fn unescape_stored_literal(s: &str) -> Option<Cow<'_, str>> {
-    let b = s.as_bytes();
-    if !b.contains(&b'\\') {
-        return Some(Cow::Borrowed(s));
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'\\' {
-            let start = i;
-            while i < b.len() && b[i] != b'\\' {
-                i += 1;
-            }
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        let (c, width) = match b.get(i + 1) {
-            Some(b't') => ('\t', 2),
-            Some(b'b') => ('\u{8}', 2),
-            Some(b'n') => ('\n', 2),
-            Some(b'r') => ('\r', 2),
-            Some(b'f') => ('\u{c}', 2),
-            Some(b'"') => ('"', 2),
-            Some(b'\'') => ('\'', 2),
-            Some(b'\\') => ('\\', 2),
-            Some(b'u') => (hex_escape(b, i + 2, 4)?, 6),
-            Some(b'U') => (hex_escape(b, i + 2, 8)?, 10),
-            _ => return None,
-        };
-        out.push(c);
-        i += width;
-    }
-    Some(Cow::Owned(out))
-}
-
-fn hex_escape(b: &[u8], at: usize, len: usize) -> Option<char> {
-    let digits = b.get(at..at + len)?;
-    let mut cp: u32 = 0;
-    for &d in digits {
-        cp = cp * 16 + (d as char).to_digit(16)?;
-    }
-    char::from_u32(cp)
 }
 
 fn int64_ids(array: &ArrayRef) -> Result<&Int64Array, ObjectIdDictionaryError> {
@@ -401,7 +261,8 @@ impl ObjectIdDictionary for VortexObjectIdDictionary {
 mod tests {
     use super::*;
     use crate::test_util::{FIXTURE_STORES, Fixture};
-    use rdf_fusion_common::NamedNodeRef;
+    use rdf_fusion_common::{Literal, NamedNode, NamedNodeRef};
+    use std::str::FromStr;
 
     #[tokio::test]
     async fn round_trips_every_term_kind() {
@@ -431,30 +292,72 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_escapes_and_non_ascii() {
+        // Objects, each beside the term it names, decoded from the spellings
+        // the store keeps for them: escapes (`\b` and `\f` kept by name, other
+        // control characters as `\u` escapes), a `^^<` inside a value, the
+        // empty literal and a non-ASCII IRI. The upper-case language tag, the
+        // `xsd:string` typing and the `\U` escape are rewritten before they are
+        // stored (lower case, a simple literal, the character itself).
+        let integer = NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap();
+        let objects = [
+            (
+                "\"line1\\nline2 \\\"q\\\" \\\\ \\t é 中文 😀\"",
+                Term::from(Literal::new_simple_literal(
+                    "line1\nline2 \"q\" \\ \t é 中文 😀",
+                )),
+            ),
+            (
+                "\"cr\\r \\u0001 \\b \\f \\u007F \\U0001F600\"",
+                Term::from(Literal::new_simple_literal(
+                    "cr\r \u{1} \u{8} \u{c} \u{7f} 😀",
+                )),
+            ),
+            (
+                "\"tricky \\\"^^<not-a-dt>\"",
+                Term::from(Literal::new_simple_literal("tricky \"^^<not-a-dt>")),
+            ),
+            (
+                "\"hello\"@en-US",
+                Term::from(
+                    Literal::new_language_tagged_literal("hello", "en-us").unwrap(),
+                ),
+            ),
+            (
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                Term::from(Literal::new_typed_literal("42", integer)),
+            ),
+            (
+                "\"abc\"^^<http://www.w3.org/2001/XMLSchema#string>",
+                Term::from(Literal::new_simple_literal("abc")),
+            ),
+            ("\"\"", Term::from(Literal::new_simple_literal(""))),
+            (
+                "<http://ex/\u{e4}/中文>",
+                Term::from(NamedNode::new("http://ex/\u{e4}/中文").unwrap()),
+            ),
+        ];
+        let nquads: String = objects
+            .iter()
+            .map(|(object, _)| format!("<http://ex/\u{e4}> <http://ex/p> {object} .\n"))
+            .collect();
+        let subject = Term::from(NamedNode::new("http://ex/\u{e4}").unwrap());
+        let terms: Vec<Term> = objects
+            .into_iter()
+            .map(|(_, term)| term)
+            .chain([subject])
+            .collect();
         for kind in FIXTURE_STORES {
-            let fx = Fixture::from_nquads(
-                "<http://ex/\u{e4}> <http://ex/p> \"line1\\nline2 \\\"q\\\" \\\\ \\t é 中文 😀\" .\n",
-                kind,
-                vec![],
-            )
-            .await;
-            let object = Term::from(Literal::new_simple_literal(
-                "line1\nline2 \"q\" \\ \t é 中文 😀",
-            ));
-            let subject = Term::from(NamedNode::new("http://ex/\u{e4}").unwrap());
-            for term in [object, subject] {
-                let code = fx
-                    .dictionary
-                    .encode_term(term.as_ref())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    fx.dictionary.decode_terms(&[code]).await.unwrap(),
-                    vec![term],
-                    "{kind:?}"
-                );
+            let fx = Fixture::from_nquads(&nquads, kind, vec![]).await;
+            let mut codes = Vec::new();
+            for term in &terms {
+                let code = fx.dictionary.encode_term(term.as_ref()).await.unwrap();
+                codes.push(code.unwrap_or_else(|| panic!("{kind:?}: {term} is stored")));
             }
+            assert_eq!(
+                fx.dictionary.decode_terms(&codes).await.unwrap(),
+                terms,
+                "{kind:?}"
+            );
         }
     }
 
@@ -497,9 +400,17 @@ mod tests {
             let nope =
                 PlainTermScalar::from(NamedNodeRef::new("http://ex/nope").unwrap());
             assert_eq!(fx.dictionary.try_get_object_id(&nope).await.unwrap(), None);
+            // Beside a stored term's code, the error names the missing one.
+            let known = fx
+                .dictionary
+                .encode_term(NamedNodeRef::new("http://ex/a").unwrap().into())
+                .await
+                .unwrap()
+                .unwrap();
+            let missing = u64::from(u32::MAX);
             assert!(matches!(
-                fx.dictionary.decode_terms(&[u32::MAX as u64]).await,
-                Err(VortexStorageError::UnknownCode(_))
+                fx.dictionary.decode_terms(&[known, missing]).await,
+                Err(VortexStorageError::UnknownCode(code)) if code == missing
             ));
         }
     }
@@ -543,26 +454,5 @@ mod tests {
         let (third, _) = dict.decode_distinct(&[p]).await.unwrap();
         assert_eq!(third[0].as_ref(), &Term::from_str("<http://ex/p>").unwrap());
         assert_eq!(dict.cache_len(), 1);
-    }
-
-    #[test]
-    fn parse_stored_term_matches_term_from_str() {
-        for s in [
-            "<http://ex/a>",
-            "<http://ex/\u{e4}/中文>",
-            "_:b1",
-            "\"plain\"",
-            "\"line1\\nline2 \\\"q\\\" \\\\ \\t \\r \\u00e9 \\U0001F600\"",
-            "\"tricky \\\"^^<not-a-dt>\"",
-            "\"hello\"@en-US",
-            "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-            "\"abc\"^^<http://www.w3.org/2001/XMLSchema#string>",
-        ] {
-            assert_eq!(
-                parse_stored_term(s).unwrap(),
-                Term::from_str(s).unwrap(),
-                "{s}"
-            );
-        }
     }
 }

@@ -11,7 +11,7 @@ use datafusion::physical_plan::metrics::{
 };
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use vortex_rdf_core::{Keep, QuadColumn, TermCode, VortexRdfStore};
+use vortex_rdf_core::{Keep, QuadColumn, VortexRdfStore};
 
 /// The metric counting the keeps of the first poll: the graph's and the dynamic filters'.
 const KEEPS_APPLIED: &str = "keeps_applied";
@@ -19,8 +19,6 @@ const KEEPS_APPLIED: &str = "keeps_applied";
 const KEEP_SET_CODES: &str = "keep_set_codes";
 /// The metric summing the widths (`hi - lo`, saturating) of the first poll's range keeps.
 const KEEP_RANGE_CODES: &str = "keep_range_codes";
-/// The metric counting the keeps of the first poll that were skipped, as they prune nothing.
-const KEEPS_SKIPPED: &str = "keeps_skipped";
 /// The metric counting the windows of the first poll (one at most).
 const WINDOW_APPLIED: &str = "window_applied";
 
@@ -32,8 +30,6 @@ pub(super) struct FirstPoll {
     /// The most rows the scan's consumer needs.
     pub(super) fetch: Option<usize>,
     pub(super) partitions: NonZeroUsize,
-    /// The view's code bounds at planning, per quad column.
-    pub(super) code_bounds: [Option<(TermCode, TermCode)>; 4],
     pub(super) metrics: FirstPollMetrics,
 }
 
@@ -42,7 +38,6 @@ pub(super) struct FirstPollMetrics {
     keeps_applied: Count,
     keep_set_codes: Count,
     keep_range_codes: Count,
-    keeps_skipped: Count,
     window_applied: Count,
     vortex_wait: Time,
 }
@@ -59,7 +54,6 @@ impl FirstPollMetrics {
             keeps_applied: counter(KEEPS_APPLIED),
             keep_set_codes: counter(KEEP_SET_CODES),
             keep_range_codes: counter(KEEP_RANGE_CODES),
-            keeps_skipped: counter(KEEPS_SKIPPED),
             window_applied: counter(WINDOW_APPLIED),
             vortex_wait,
         }
@@ -96,8 +90,8 @@ impl FirstPoll {
     /// `hash_lookup` filter to evaluate per batch.
     pub(super) async fn run(self) -> DFResult<PreparedScan> {
         let pushed = read_dynamic_filters(&self.dynamic_filters, &self.resolved.outputs)?;
-        // In column order, the graph's last: a keep on the subject, which a store sorted by
-        // subject locates without a read, narrows first.
+        // In any order: vortex-rdf plans the keeps together. It drops those that hold every code of
+        // their column, and runs the others in column order.
         let mut keeps = pushed.keeps;
         keeps.extend(
             self.resolved
@@ -105,14 +99,6 @@ impl FirstPoll {
                 .clone()
                 .map(|keep| (QuadColumn::G, keep)),
         );
-
-        // A range that covers all the codes of its column admits every row: reading the column
-        // to apply it would prune nothing. Skipping a keep is always safe, as keeps only prune.
-        let before = keeps.len();
-        keeps.retain(|(column, keep)| {
-            !covers_bounds(keep, self.code_bounds[*column as usize])
-        });
-        self.metrics.keeps_skipped.add(before - keeps.len());
         self.metrics.record_keeps(&keeps);
 
         let wait = &self.metrics.vortex_wait;
@@ -137,21 +123,19 @@ impl FirstPoll {
     }
 }
 
-/// Whether `keep` is a range that holds every code in `bounds` (the known bounds of its column).
-fn covers_bounds(keep: &Keep, bounds: Option<(TermCode, TermCode)>) -> bool {
-    match (keep, bounds) {
-        (Keep::Range(lo, hi), Some((min, max))) => lo <= &min && &max < hi,
-        _ => false,
-    }
-}
-
 /// The output of `future`, adding the time until it is there to `wait`.
-async fn waited<T>(
+///
+/// `future` is boxed: vortex-rdf's view futures take about 10 KB, past the workspace's
+/// `future-size-threshold`, and would otherwise be part of the scan's own future.
+fn waited<T>(
     wait: &Time,
     future: impl Future<Output = vortex_rdf_core::Result<T>>,
-) -> DFResult<T> {
-    let asked = Instant::now();
-    let output = future.await;
-    wait.add_elapsed(asked);
-    output.map_err(vortex_error)
+) -> impl Future<Output = DFResult<T>> {
+    let future = Box::pin(future);
+    async move {
+        let asked = Instant::now();
+        let output = future.await;
+        wait.add_elapsed(asked);
+        output.map_err(vortex_error)
+    }
 }

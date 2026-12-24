@@ -31,7 +31,7 @@ const KEEP_SET_CAP: usize = 4096;
 
 /// What the current values of a scan's dynamic filters imply for the scan.
 pub(crate) struct PushedFilters {
-    /// The keeps on the scan's output columns, in column order.
+    /// The keeps on the scan's output columns, at most one per column, in no particular order.
     pub keeps: Vec<(QuadColumn, Keep)>,
     /// The conjunction of the parts that hold a `hash_lookup`, which the scan evaluates per batch.
     pub residual: Option<Arc<dyn PhysicalExpr>>,
@@ -75,7 +75,7 @@ pub(crate) fn read_dynamic_filters(
         }
     }
 
-    let mut keeps: Vec<_> = constraints
+    let keeps = constraints
         .0
         .into_iter()
         .filter_map(|(name, constraint)| {
@@ -83,7 +83,6 @@ pub(crate) fn read_dynamic_filters(
             Some((output.column, constraint.into_keep()?))
         })
         .collect();
-    keeps.sort_by_key(|(column, _)| *column as u8);
     Ok(PushedFilters {
         keeps,
         residual: conjunction_opt(residuals),
@@ -675,8 +674,10 @@ mod tests {
             InListExpr::try_new_from_array(struct_expr, tuples, false, &schema())
                 .unwrap(),
         );
+        let mut keeps = keeps(expr);
+        keeps.sort_by_key(|(column, _)| *column as u8);
         assert_eq!(
-            keeps(expr),
+            keeps,
             vec![
                 (QuadColumn::S, Keep::set([10, 30])),
                 (QuadColumn::O, Keep::set([2, 4])),

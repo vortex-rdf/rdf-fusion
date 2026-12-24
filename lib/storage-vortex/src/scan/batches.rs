@@ -14,7 +14,7 @@ use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::metrics::{Count, Time};
 use futures::{Stream, StreamExt};
 use std::sync::Arc;
-use vortex_buffer::Buffer;
+use vortex_rdf_core::vortex::buffer::Buffer;
 use vortex_rdf_core::{CodeChunkStream, QuadColumn, TermCode};
 
 /// Turns the code chunks of a scan's read columns into batches of its schema.
@@ -151,7 +151,7 @@ fn equality_mask(
 mod tests {
     use super::*;
     use datafusion::arrow::array::Array;
-    use vortex_buffer::buffer;
+    use vortex_rdf_core::vortex::buffer::buffer;
 
     #[test]
     fn codes_to_ids_reuses_the_code_buffer() {

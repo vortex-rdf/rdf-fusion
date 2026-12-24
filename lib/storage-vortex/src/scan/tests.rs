@@ -25,7 +25,7 @@ use rdf_fusion_common::{
 };
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use vortex_rdf_core::{IndexType, QuadColumn};
+use vortex_rdf_core::IndexType;
 
 const A: &str = "<http://ex/a>";
 const B: &str = "<http://ex/b>";
@@ -393,6 +393,49 @@ async fn rows_dropped_from_the_view_make_the_count_a_bound() {
     }
 }
 
+/// The distinct counts the scan `plan` reports, one per output column.
+fn distinct_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<Precision<usize>> {
+    StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .expect("statistics")
+        .column_statistics
+        .iter()
+        .map(|column| column.distinct_count)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_bound_predicate_reports_its_distinct_subjects_and_objects() {
+    for kind in FIXTURE_STORES {
+        let generated = Fixture::from_nquads(
+            &generated_nquads(10_000),
+            kind,
+            vec![IndexType::SecondaryByCopy],
+        )
+        .await;
+        // p0's 3,334 quads have as many subjects and 100 objects.
+        let p0 = generated
+            .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
+            .await;
+        assert_eq!(
+            distinct_counts(&p0),
+            [Precision::Inexact(3_334), Precision::Inexact(100)],
+            "{kind:?}"
+        );
+        // 34 of them have the object o3: at most as many subjects.
+        let o3 = generated
+            .scan(
+                &default_graph("?s", "<http://ex/p0>", "<http://ex/o3>"),
+                None,
+            )
+            .await;
+        assert_eq!(distinct_counts(&o3), [Precision::Inexact(34)], "{kind:?}");
+        // Without a bound predicate, nothing is known.
+        let all = generated.scan(&default_graph("?s", "?p", "?o"), None).await;
+        assert_eq!(distinct_counts(&all), [Precision::Absent; 3], "{kind:?}");
+    }
+}
+
 #[tokio::test]
 async fn explain_shows_the_access_path_and_the_pushdowns() {
     for kind in FIXTURE_STORES {
@@ -517,21 +560,15 @@ fn between(column: &Arc<dyn PhysicalExpr>, lo: i64, hi: i64) -> Arc<dyn Physical
 }
 
 #[tokio::test]
-async fn range_keeps_are_measured_and_covering_ones_skipped() {
+async fn range_keeps_are_measured() {
     let fixture = generated().await;
     let plan = fixture
         .scan(&default_graph("?s", "<http://ex/p0>", "?o"), None)
         .await;
     let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
     let unfiltered = fixture.rows(Arc::clone(&plan)).await;
-    // vortex-rdf knows a column's bounds only for pushed-down equalities, so set a (true)
-    // bound for the subjects: every code.
-    let mut bounded = scan_of(&plan).clone();
-    bounded.view_statistics.code_bounds[QuadColumn::S as usize] =
-        Some((0, i64::MAX as u64));
-    let plan: Arc<dyn ExecutionPlan> = Arc::new(bounded);
 
-    // A range inside the subjects' codes prunes: it is applied and its width recorded.
+    // A range inside the subjects' codes prunes, and its width is recorded.
     let (lo, hi) = (
         fixture.code("<http://ex/s3>").await as i64,
         fixture.code("<http://ex/s6>").await as i64,
@@ -546,13 +583,12 @@ async fn range_keeps_are_measured_and_covering_ones_skipped() {
     let narrowed_rows = fixture.rows(Arc::clone(&narrowed)).await;
     assert!(narrowed_rows.len() < unfiltered.len());
     assert_eq!(metric(&narrowed, "keeps_applied"), Some(1));
-    assert_eq!(metric(&narrowed, "keeps_skipped"), Some(0));
     assert_eq!(
         metric(&narrowed, "keep_range_codes"),
         Some((hi - lo + 1) as usize)
     );
 
-    // A range holding every code of the column prunes nothing: it is skipped.
+    // A range holding every code of the column keeps every row.
     let covering = pushed(
         &plan,
         vec![dynamic(
@@ -561,9 +597,7 @@ async fn range_keeps_are_measured_and_covering_ones_skipped() {
         )],
     );
     assert_eq!(fixture.rows(Arc::clone(&covering)).await, unfiltered);
-    assert_eq!(metric(&covering, "keeps_applied"), Some(0));
-    assert_eq!(metric(&covering, "keeps_skipped"), Some(1));
-    assert_eq!(metric(&covering, "keep_range_codes"), Some(0));
+    assert_eq!(metric(&covering, "keeps_applied"), Some(1));
 }
 
 #[tokio::test]
