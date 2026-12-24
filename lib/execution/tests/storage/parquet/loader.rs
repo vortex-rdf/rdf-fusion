@@ -1,8 +1,9 @@
+use datafusion::arrow::array::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::logical_expr::{Extension, LogicalPlan};
-use datafusion::physical_plan::displayable;
+use datafusion::physical_plan::{collect_partitioned, displayable};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use futures::StreamExt;
 use object_store::memory::InMemory;
@@ -511,6 +512,54 @@ impl TestEnv {
             .build()
             .unwrap()
     }
+}
+
+/// All matching rows are in the same row group. Nevertheless, both partitions of the scan (one per
+/// 65,536 rows) read half of them.
+#[tokio::test]
+async fn test_parquet_scan_splits_matching_rows_evenly() {
+    let config = SessionConfig::new().with_target_partitions(2).set_bool(
+        // Otherwise, a partition could read the share of the other one.
+        "datafusion.execution.enable_file_stream_work_stealing",
+        false,
+    );
+    let env = TestEnv::with_config(config).await;
+    let ntriples = (0..66_000)
+        .map(|i| {
+            let predicate = if i < 65_537 { "p2" } else { "p1" };
+            format!(
+                "<http://example.org/s{i}> <http://example.org/{predicate}> \"o\" .\n"
+            )
+        })
+        .collect::<String>();
+    env.put("input.nt", ntriples).await;
+    let output_url = Url::parse("memory:///dataset/").unwrap();
+    env.load_with_sort_orders("memory:///input.nt", &output_url, &["Native(GPOS)"])
+        .await
+        .unwrap();
+
+    let context = env.rdf_fusion_context(env.open_storage(output_url).await);
+    let query = rdf_fusion_sparql_parser::parse_query(
+        &context.create_view(),
+        "SELECT ?s WHERE { ?s <http://example.org/p2> ?o }",
+        &ParserOptions::default(),
+    )
+    .unwrap();
+    let (_, explanation) = context
+        .execute_query(&query, QueryOptions::default())
+        .await
+        .unwrap();
+    let batches = collect_partitioned(
+        Arc::clone(&explanation.execution_plan),
+        context.session_context().task_ctx(),
+    )
+    .await
+    .unwrap();
+    let rows_per_partition = batches
+        .iter()
+        .map(|batches| batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+        .collect::<Vec<_>>();
+    assert_eq!(rows_per_partition, vec![32_769, 32_768]);
 }
 
 const NUM_SUBJECTS: usize = 210;

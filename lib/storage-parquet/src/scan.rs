@@ -10,6 +10,7 @@ use datafusion::datasource::physical_plan::{
 };
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{
     OrderingRequirements, PhysicalSortExpr, ScalarFunctionExpr,
@@ -229,7 +230,8 @@ impl ParquetQuadScanExec {
     /// the rows that match a quad pattern are usually next to each other, and most of these byte
     /// ranges would not contain any of them. Hence, the row groups that remain after eager pruning
     /// are split instead, without cutting inside a row group (which would duplicate dictionary and
-    /// boundary page decoding).
+    /// boundary page decoding). With `vortex_plan_parity`, row groups are cut nevertheless, as the
+    /// scan could have fewer partitions than the one of the Vortex storage otherwise.
     fn repartition_inner(
         &self,
         target_partitions: usize,
@@ -245,7 +247,12 @@ impl ParquetQuadScanExec {
                 .iter()
                 .flat_map(|group| group.files().iter().cloned())
                 .collect();
-            if let Some(groups) = split_selected_row_groups(&files, target_partitions) {
+            let groups = if self.vortex_plan_parity {
+                split_selected_rows(&files, target_partitions)
+            } else {
+                split_selected_row_groups(&files, target_partitions)
+            };
+            if let Some(groups) = groups {
                 if groups.len() <= scan_config.file_groups.len() {
                     return Ok(None);
                 }
@@ -298,7 +305,7 @@ impl ParquetQuadScanExec {
         // DataFusion does not split scans below `repartition_file_min_size` bytes.
         let mut config = config.clone();
         config.optimizer.repartition_file_min_size = 1;
-        let inner = self.inner.repartitioned(partitions, &config)?;
+        let inner = self.repartition_inner(partitions, &config)?;
         Ok(inner.and_then(|new_inner| self.wrap_inner(new_inner)))
     }
 }
@@ -318,11 +325,7 @@ fn split_selected_row_groups(
         let access_plan = file.extension::<ParquetAccessPlan>()?;
         let RowGroupRows(num_rows) = file.extension::<RowGroupRows>()?;
         for (row_group, access) in access_plan.inner().iter().enumerate() {
-            let count = match access {
-                RowGroupAccess::Skip => 0,
-                RowGroupAccess::Scan => num_rows[row_group],
-                RowGroupAccess::Selection(selection) => selection.row_count(),
-            };
+            let count = count_selected_rows(access, num_rows[row_group]);
             if count > 0 {
                 row_groups.push((file_idx, row_group, count));
             }
@@ -362,6 +365,79 @@ fn split_selected_row_groups(
             .collect()
     });
     Some(groups.map(FileGroup::new).collect())
+}
+
+/// Splits the selected rows of the `files` into up to `n` groups of the same size, preserving their
+/// order. In contrast to [`split_selected_row_groups`], this cuts inside row groups. Returns [`None`]
+/// if a file has not been pruned.
+fn split_selected_rows(files: &[PartitionedFile], n: usize) -> Option<Vec<FileGroup>> {
+    let mut selected_rows = 0;
+    for file in files {
+        let access_plan = file.extension::<ParquetAccessPlan>()?;
+        let RowGroupRows(num_rows) = file.extension::<RowGroupRows>()?;
+        for (access, num_rows) in access_plan.inner().iter().zip(num_rows) {
+            selected_rows += count_selected_rows(access, *num_rows);
+        }
+    }
+
+    let rows_per_group = selected_rows.div_ceil(n).max(1);
+    let groups = (0..selected_rows).step_by(rows_per_group).map(|start| {
+        let (mut offset, mut limit) = (start, rows_per_group);
+        files
+            .iter()
+            .filter_map(|file| select_rows(file, &mut offset, &mut limit))
+            .collect()
+    });
+    Some(groups.map(FileGroup::new).collect())
+}
+
+/// Restricts the access plan of the `file` to `limit` selected rows after the first `offset` ones.
+/// Both are reduced by the rows of this file, such that the next file can continue. Returns [`None`]
+/// if no row remains.
+fn select_rows(
+    file: &PartitionedFile,
+    offset: &mut usize,
+    limit: &mut usize,
+) -> Option<PartitionedFile> {
+    let mut access_plan = file.extension::<ParquetAccessPlan>()?.clone().into_inner();
+    let RowGroupRows(num_rows) = file.extension::<RowGroupRows>()?;
+    for (access, num_rows) in access_plan.iter_mut().zip(num_rows) {
+        let count = count_selected_rows(access, *num_rows);
+        let skipped = count.min(*offset);
+        let selected = (count - skipped).min(*limit);
+        *offset -= skipped;
+        *limit -= selected;
+
+        if selected == 0 {
+            *access = RowGroupAccess::Skip;
+        } else if selected < count {
+            let rows = RowSelection::from(vec![
+                RowSelector::skip(skipped),
+                RowSelector::select(selected),
+                RowSelector::skip(count - skipped - selected),
+            ]);
+            *access = RowGroupAccess::Selection(match access {
+                RowGroupAccess::Selection(selection) => selection.and_then(&rows),
+                RowGroupAccess::Scan | RowGroupAccess::Skip => rows,
+            });
+        }
+    }
+    access_plan
+        .iter()
+        .any(RowGroupAccess::should_scan)
+        .then(|| {
+            file.clone()
+                .with_extension(ParquetAccessPlan::new(access_plan))
+        })
+}
+
+/// Returns the number of selected rows in a row group with `num_rows` rows.
+fn count_selected_rows(access: &RowGroupAccess, num_rows: usize) -> usize {
+    match access {
+        RowGroupAccess::Skip => 0,
+        RowGroupAccess::Scan => num_rows,
+        RowGroupAccess::Selection(selection) => selection.row_count(),
+    }
 }
 
 fn count_rg_groups(row_groups: &[(usize, usize, usize)], limit: usize) -> usize {
@@ -810,7 +886,6 @@ fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
     fn make_file(
         name: &str,
@@ -922,6 +997,7 @@ mod tests {
         let groups = repartition_groups(
             vec![FileGroup::new(vec![f0]), FileGroup::new(vec![f1])],
             4,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -945,13 +1021,86 @@ mod tests {
         let groups = repartition_groups(
             vec![FileGroup::new(vec![f0]), FileGroup::new(vec![f1])],
             4,
+            false,
         );
         assert!(groups.is_none());
+    }
+
+    #[test]
+    fn repartitioned_with_vortex_plan_parity_splits_the_matching_rows_evenly() {
+        let selection = vec![RowSelector::skip(4), RowSelector::select(6)];
+        let f0 = make_file(
+            "a",
+            vec![
+                RowGroupAccess::Skip,
+                RowGroupAccess::Selection(selection.into()),
+                RowGroupAccess::Scan,
+            ],
+            vec![10, 10, 4],
+        );
+        let f1 = make_file("b", vec![RowGroupAccess::Scan], vec![5]);
+
+        let file_groups = vec![FileGroup::new(vec![f0, f1])];
+        let groups = repartition_groups(file_groups, 4, true).unwrap();
+        assert_eq!(
+            selected_rows(&groups),
+            vec![
+                vec!["a[1] 4..8"],
+                vec!["a[1] 8..10", "a[2] 0..2"],
+                vec!["a[2] 2..4", "b[0] 0..2"],
+                vec!["b[0] 2..5"],
+            ]
+        );
+    }
+
+    #[test]
+    fn repartitioned_with_vortex_plan_parity_does_not_split_an_empty_scan() {
+        assert!(repartition_groups(vec![], 4, true).is_none());
+    }
+
+    /// Returns the selected rows of each row group, for each file group.
+    fn selected_rows(groups: &[FileGroup]) -> Vec<Vec<String>> {
+        let selected_rows_of_file = |file: &PartitionedFile| {
+            assert!(file.range.is_none(), "The file is split into byte ranges");
+            let access_plan = file.extension::<ParquetAccessPlan>().unwrap();
+            let RowGroupRows(num_rows) = file.extension::<RowGroupRows>().unwrap();
+            let mut selected = Vec::new();
+            for (row_group, access) in access_plan.inner().iter().enumerate() {
+                let selectors = match access {
+                    RowGroupAccess::Skip => continue,
+                    RowGroupAccess::Scan => {
+                        vec![RowSelector::select(num_rows[row_group])]
+                    }
+                    RowGroupAccess::Selection(selection) => selection.clone().into(),
+                };
+                let mut end = 0;
+                for selector in selectors {
+                    let start = end;
+                    end += selector.row_count;
+                    if !selector.skip {
+                        let path = file.path();
+                        selected.push(format!("{path}[{row_group}] {start}..{end}"));
+                    }
+                }
+                assert_eq!(end, num_rows[row_group], "A selection covers all rows");
+            }
+            assert!(
+                !selected.is_empty(),
+                "No rows are selected in {}",
+                file.path()
+            );
+            selected
+        };
+        let groups = groups.iter();
+        groups
+            .map(|group| group.iter().flat_map(selected_rows_of_file).collect())
+            .collect()
     }
 
     fn repartition_groups(
         file_groups: Vec<FileGroup>,
         target_partitions: usize,
+        vortex_plan_parity: bool,
     ) -> Option<Vec<FileGroup>> {
         use datafusion::arrow::datatypes::Schema;
         use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -972,7 +1121,7 @@ mod tests {
             Arc::new(DataSourceExec::new(Arc::new(scan_config))),
             ExecutionPlanMetricsSet::new(),
             None,
-            false,
+            vortex_plan_parity,
         )
         .unwrap();
 
