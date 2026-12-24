@@ -12,6 +12,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::equivalence::ProjectionMapping;
 use datafusion::physical_expr::expressions::Column as PhysicalColumn;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, Time,
@@ -303,7 +304,9 @@ impl ExecutionPlan for DecodeObjectIdsExec {
             is_exhausted: false,
         };
 
-        Ok(Box::pin(stream))
+        // The joins below can turn one batch of a scan into thousands without yielding. Meanwhile,
+        // a task that this one has woken may have to wait, even if another core is idle.
+        Ok(make_cooperative(Box::pin(stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -503,11 +506,14 @@ mod tests {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::config::SessionConfig;
     use datafusion::logical_expr::{Volatility, create_udf};
     use datafusion::physical_plan::StatisticsContext;
+    use datafusion::physical_plan::joins::CrossJoinExec;
+    use futures::StreamExt;
+    use std::cell::Cell;
 
-    /// Decodes `id` into `term` and keeps `other` as `kept`, over three rows.
-    fn decode_exec() -> Arc<DecodeObjectIdsExec> {
+    fn three_rows() -> Arc<dyn ExecutionPlan> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::UInt32, true),
             Field::new("other", DataType::UInt32, false),
@@ -520,14 +526,26 @@ mod tests {
             ],
         )
         .unwrap();
-        let input =
-            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    /// One batch with a single column of the ids `0..rows`.
+    fn id_column(name: &str, rows: u32) -> Arc<dyn ExecutionPlan> {
+        let field = Field::new(name, DataType::UInt32, false);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let ids = Arc::new(UInt32Array::from_iter_values(0..rows));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids]).unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    /// Decodes `id` into `term` and keeps `other` as `kept`.
+    fn decode_exec(input: Arc<dyn ExecutionPlan>) -> Arc<DecodeObjectIdsExec> {
         let decode = create_udf(
             "decode",
             vec![DataType::UInt32],
             DataType::Utf8,
             Volatility::Immutable,
-            Arc::new(|_: &[ColumnarValue]| unimplemented!("only planned")),
+            Arc::new(|ids: &[ColumnarValue]| ids[0].cast_to(&DataType::Utf8, None)),
         );
         let projections = vec![
             ObjectIdDecodingExecProjection::Decode {
@@ -546,7 +564,7 @@ mod tests {
 
     #[test]
     fn forwards_the_input_row_count() {
-        let exec: Arc<dyn ExecutionPlan> = decode_exec();
+        let exec: Arc<dyn ExecutionPlan> = decode_exec(three_rows());
 
         let statistics = StatisticsContext::new()
             .compute(exec.as_ref(), &StatisticsArgs::new())
@@ -570,7 +588,7 @@ mod tests {
             column_statistics: vec![ids(1, 9), ids(4, 6)],
         };
 
-        let statistics = decode_exec()
+        let statistics = decode_exec(three_rows())
             .statistics_from_inputs(&[Arc::new(input)], &StatisticsArgs::new())
             .unwrap();
 
@@ -582,5 +600,31 @@ mod tests {
             ..ColumnStatistics::new_unknown()
         };
         assert_eq!(statistics.column_statistics, vec![decoded, ids(4, 6)]);
+    }
+
+    #[tokio::test]
+    async fn yields_while_decoding_the_output_of_a_join() {
+        // One batch per side becomes 1,000 batches of one row.
+        let join = CrossJoinExec::new(id_column("id", 1_000), id_column("other", 1));
+        let config = SessionConfig::new().with_batch_size(1);
+        let context = Arc::new(TaskContext::default().with_session_config(config));
+        let mut batches = decode_exec(Arc::new(join)).execute(0, context).unwrap();
+
+        let decoded = Cell::new(0);
+        let decode_all = async {
+            while let Some(batch) = batches.next().await {
+                assert_eq!(batch.unwrap().num_rows(), 1);
+                decoded.set(decoded.get() + 1);
+            }
+        };
+        // `join!` polls the second future once the first one yields.
+        let ((), decoded_at_first_turn) =
+            futures::join!(decode_all, async { decoded.get() });
+
+        assert_eq!(decoded.get(), 1_000);
+        assert!(
+            (1..1_000).contains(&decoded_at_first_turn),
+            "the other future had to wait for {decoded_at_first_turn} batches"
+        );
     }
 }
