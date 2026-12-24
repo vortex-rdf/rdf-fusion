@@ -188,7 +188,8 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
 ///   of the terms.
 ///
 /// [`ExistenceJoinSelection`] takes the place of [`JoinSelection`]: it also builds the hash tables of
-/// `FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` on their smaller input.
+/// `FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` on their smaller input, and leaves out the rows
+/// of the subquery that the outer pattern cannot match.
 ///
 /// Rules that did not change the plans of the evaluated queries (BSBM, W3C test suite) but
 /// can apply to SPARQL queries are kept. For example, [`SkippableLimitPushdown`] and
