@@ -51,3 +51,7 @@ harness = false
 [[bench]]
 name = "local_object_id_growth"
 harness = false
+
+[[bench]]
+name = "delta_quads_updates"
+harness = false

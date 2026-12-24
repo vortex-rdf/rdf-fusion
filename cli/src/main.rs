@@ -19,7 +19,7 @@ use rdf_fusion::common::memory::available_memory;
 use rdf_fusion::encoding::QuadStorageEncodingName;
 use rdf_fusion::execution::{
     RdfFusionContext, RdfFusionContextBuilder, default_metadata_cache_limit,
-    session_config_from_env_for_rdf_fusion,
+    default_runtime_env_builder, session_config_from_env_for_rdf_fusion,
 };
 use rdf_fusion::storage::delta::{DeltaQuadsStorageBuilder, LoadMode};
 use rdf_fusion::storage::parquet::ParquetQuadStorage;
@@ -162,7 +162,7 @@ pub async fn main() -> anyhow::Result<()> {
 async fn create_store(args: &Args) -> anyhow::Result<Store> {
     let location = Url::parse(&resolve_location(&args.storage.location)?)
         .context("Invalid object store URL")?;
-    let session_config = create_cli_session_config(&location, &args.command)?;
+    let session_config = create_cli_session_config(&location)?;
     let rdf_fusion_options = session_config
         .rdf_fusion_options()
         .expect("RDF fusion options must be set")
@@ -235,24 +235,11 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
     Ok(Store::new(context))
 }
 
-/// Creates the session config of the CLI for a store at `location` that executes `command`.
-fn create_cli_session_config(
-    location: &Url,
-    command: &Command,
-) -> anyhow::Result<SessionConfig> {
+/// Creates the session config of the CLI for a store at `location`.
+fn create_cli_session_config(location: &Url) -> anyhow::Result<SessionConfig> {
     let mut config = session_config_from_env_for_rdf_fusion()?;
 
     // CLI-specific overrides
-    //
-    // For queries, a single partition avoids the repartitioning overhead, which dominates for the
-    // selective queries that are typical for SPARQL workloads. Loading and optimizing keep
-    // DataFusion's default (the number of cores), as they parse, encode, and write the quads in
-    // parallel.
-    let is_bulk_command = matches!(command, Command::Load { .. } | Command::Optimize);
-    if env::var("DATAFUSION_EXECUTION_TARGET_PARTITIONS").is_err() && !is_bulk_command {
-        config = config.with_target_partitions(1);
-    }
-
     //
     // Executing small scans during planning overlaps their latency, which only pays off for
     // remote stores. Larger thresholds also execute broad patterns (e.g., all labels) that dynamic
@@ -483,7 +470,7 @@ fn runtime_env_builder_from_env(
         disk_manager = disk_manager.with_max_temp_directory_size(size as u64);
     }
 
-    let mut builder = RuntimeEnvBuilder::new()
+    let mut builder = default_runtime_env_builder()
         .with_disk_manager_builder(disk_manager)
         .with_cache_manager(cache_config);
 
