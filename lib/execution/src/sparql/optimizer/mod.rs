@@ -1,3 +1,4 @@
+mod existence_join_selection;
 mod single_pass_projection_pushdown;
 mod skippable_aggregate_statistics;
 mod skippable_ensure_requirements;
@@ -7,6 +8,7 @@ mod skippable_limited_distinct_aggregation;
 mod skippable_optimize_aggregate_order;
 mod skippable_pushdown_sort;
 
+pub use existence_join_selection::ExistenceJoinSelection;
 pub use single_pass_projection_pushdown::SinglePassProjectionPushdown;
 pub use skippable_aggregate_statistics::SkippableAggregateStatistics;
 pub use skippable_ensure_requirements::SkippableEnsureRequirements;
@@ -185,6 +187,10 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
 ///   column. SPARQL's `ORDER BY` always sorts by an expression that computes a sortable encoding
 ///   of the terms.
 ///
+/// [`ExistenceJoinSelection`] takes the place of [`JoinSelection`]: it also builds the hash tables of
+/// `FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` on their smaller input, and leaves out the rows
+/// of the subquery that the outer pattern cannot match.
+///
 /// Rules that did not change the plans of the evaluated queries (BSBM, W3C test suite) but
 /// can apply to SPARQL queries are kept. For example, [`SkippableLimitPushdown`] and
 /// [`SkippablePushdownSort`] apply to the Parquet quad scans, which support limits and sort orders.
@@ -197,7 +203,7 @@ fn create_default_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
     vec![
         Arc::new(OutputRequirements::new_add_mode()),
         Arc::new(SkippableAggregateStatistics::new()),
-        Arc::new(JoinSelection::new()),
+        Arc::new(ExistenceJoinSelection::new()),
         Arc::new(SkippableLimitedDistinctAggregation::new()),
         Arc::new(SkippableFilterPushdown::new()),
         Arc::new(SkippableEnsureRequirements::new()),
