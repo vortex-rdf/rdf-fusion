@@ -160,10 +160,8 @@ rdf-fusion-sparql-parser = { version = "=0.4.0-dev", path = "lib/sparql-parser" 
 rdf-fusion = { version = "=0.4.0-dev", path = "lib/rdf-fusion" }
 rdf-fusion-web = { version = "=0.4.0-dev", path = "lib/web" }
 
-# vortex-rdf's `decode_terms_with` and its views' distinct counts until a release has them:
-# https://github.com/vortex-rdf/vortex-rdf/issues/226
-# https://github.com/vortex-rdf/vortex-rdf/pull/278 (issue 273)
-# Then require that release for `vortex-rdf-core` above and drop this section.
+# vortex-rdf 0.17.0 until it is on crates.io: the head of its release pull request,
+# https://github.com/vortex-rdf/vortex-rdf/pull/264. Then drop this section.
 [patch.crates-io]
 vortex-rdf-core = { git = "https://github.com/vortex-rdf/vortex-rdf", rev = "4d1fc5803c06a7ef07001dcd607b867088ea3fd1" }
 
