@@ -30,8 +30,8 @@ async fn test_bgp_planner_filter() {
     ");
     assert_plan_snapshot!(physical, @"
     DecodeObjectIdsExec: projections=[decode(s) as s]
-      FilterExec: EBV(EQ(ENC_TF(STR(o@1)), 3:{value:target,language:})), projection=[s@0]
-        DecodeObjectIdsExec: projections=[s, decode(o) as o]
+      FilterExec: EBV(EQ(ENC_TF(STR(o)), 3:{value:target,language:}))@1, projection=[s@0]
+        DecodeObjectIdsExec: projections=[s, EBV(EQ(ENC_TF(STR(decode(o))), 3:{value:target,language:}))]
           ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/p1> ?o], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as s, object@3 as o], file_type=parquet
     ");
 }
@@ -99,17 +99,16 @@ async fn test_bgp_planner_complex_filter() {
       QuadPattern: triple_pattern=[?city <http://schema.org/name> ?name]
     ");
     assert_plan_snapshot!(physical, @"
-    ProjectionExec: expr=[city@0 as city, name@3 as name]
-      DecodeObjectIdsExec: projections=[decode(city) as city, pop, code, decode(name) as name]
-        FilterExec: EBV(EQ(ENC_TF(STR(code@2)), 3:{value:75001,language:})) AND EBV(GT(ENC_TF(pop@1), 5:4:1000000))
-          DecodeObjectIdsExec: projections=[city, decode(pop) as pop, decode(code) as code, name]
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@2, name@4]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@3]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@2]
-                  ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://schema.org/City>], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city], file_type=parquet
-                  ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/population> ?pop], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as pop], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/postalCode> ?code], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as code], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-              ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+    DecodeObjectIdsExec: projections=[decode(city) as city, decode(name) as name]
+      FilterExec: EBV(EQ(ENC_TF(STR(code)), 3:{value:75001,language:}))@2 AND EBV(GT(ENC_TF(pop), 5:4:1000000))@1, projection=[city@0, name@3]
+        DecodeObjectIdsExec: projections=[city, EBV(GT(ENC_TF(decode(pop)), 5:4:1000000)), EBV(EQ(ENC_TF(STR(decode(code))), 3:{value:75001,language:})), name]
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@2, name@4]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@3]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@2]
+                ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://schema.org/City>], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city], file_type=parquet
+                ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/population> ?pop], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as pop], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/postalCode> ?code], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as code], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
     ");
 }
 
@@ -136,8 +135,8 @@ async fn test_bgp_planner_filter_on_join_column_bsbm_explore_5() {
       QuadPattern: triple_pattern=[?city <http://schema.org/name> ?name]
     ");
     assert_plan_snapshot!(physical, @"
-    FilterExec: EBV(EQ(ENC_TF(STR(name@2)), 3:{value:Paris,language:})) AND EBV(EQ(ENC_TF(STR(type@1)), 3:{value:http://schema.org/City,language:})) AND EBV(EQ(ENC_TF(STR(city@0)), 3:{value:http://www.wikidata.org/entity/Q90,language:})), projection=[city@0, name@2]
-      DecodeObjectIdsExec: projections=[decode(city) as city, decode(type) as type, decode(name) as name]
+    FilterExec: EBV(EQ(ENC_TF(STR(name@2)), 3:{value:Paris,language:})) AND EBV(EQ(ENC_TF(STR(type)), 3:{value:http://schema.org/City,language:}))@1 AND EBV(EQ(ENC_TF(STR(city@0)), 3:{value:http://www.wikidata.org/entity/Q90,language:})), projection=[city@0, name@2]
+      DecodeObjectIdsExec: projections=[decode(city) as city, EBV(EQ(ENC_TF(STR(decode(type))), 3:{value:http://schema.org/City,language:})), decode(name) as name]
         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, type@1, name@3]
           ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?type], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as type], file_type=parquet
           ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://schema.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
@@ -442,8 +441,8 @@ async fn test_bgp_planner_disconnected_components_with_filter() {
 
     let (_logical, physical) = ctx.get_query_plans(query).await;
     assert_plan_snapshot!(physical, @"
-    ProjectionExec: expr=[s1@0 as s1, s2@2 as s2]
-      DecodeObjectIdsExec: projections=[decode(s1) as s1, w1, decode(s2) as s2, w2]
+    DecodeObjectIdsExec: projections=[decode(s1) as s1, decode(s2) as s2]
+      ProjectionExec: expr=[s1@0 as s1, s2@2 as s2]
         NestedLoopJoinExec: join_type=Inner, filter=EBV(EQ(join_proj_push_down_1@0, join_proj_push_down_2@1)), projection=[s1@0, w1@1, s2@3, w2@4]
           ProjectionExec: expr=[s1@0 as s1, w1@1 as w1, ENC_TF(STR(w1@1)) as join_proj_push_down_1]
             DecodeObjectIdsExec: projections=[s1, decode(w1) as w1]
@@ -492,9 +491,9 @@ async fn test_bgp_planner_three_disconnected_components_prefers_filter_pair() {
 
     let (_logical, physical) = ctx.get_query_plans(query).await;
     assert_plan_snapshot!(physical, @"
-    ProjectionExec: expr=[a@0 as a, b@4 as b, vb@5 as vb, c@2 as c]
-      DecodeObjectIdsExec: projections=[decode(a) as a, va, decode(c) as c, vc, decode(b) as b, decode(vb) as vb]
-        CrossJoinExec
+    DecodeObjectIdsExec: projections=[decode(a) as a, decode(b) as b, decode(vb) as vb, decode(c) as c]
+      CrossJoinExec
+        ProjectionExec: expr=[a@0 as a, c@2 as c]
           NestedLoopJoinExec: join_type=Inner, filter=EBV(EQ(join_proj_push_down_1@0, join_proj_push_down_2@1)), projection=[a@0, va@1, c@3, vc@4]
             ProjectionExec: expr=[a@0 as a, va@1 as va, ENC_TF(STR(va@1)) as join_proj_push_down_1]
               DecodeObjectIdsExec: projections=[a, decode(va) as va]
@@ -502,7 +501,7 @@ async fn test_bgp_planner_three_disconnected_components_prefers_filter_pair() {
             ProjectionExec: expr=[c@0 as c, vc@1 as vc, ENC_TF(STR(vc@1)) as join_proj_push_down_2]
               DecodeObjectIdsExec: projections=[c, decode(vc) as vc]
                 ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?c <http://example.org/pC> ?vc], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as c, object@3 as vc], file_type=parquet
-          ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?b <http://example.org/pB> ?vb], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as b, object@3 as vb], file_type=parquet
+        ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?b <http://example.org/pB> ?vb], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as b, object@3 as vb], file_type=parquet
     ");
     ctx.assert_solution_count(query, 2).await;
 }
