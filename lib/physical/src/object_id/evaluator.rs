@@ -1,6 +1,6 @@
 use crate::object_id::gather::gather;
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array};
-use datafusion::arrow::compute::take;
+use datafusion::arrow::compute::{concat, take};
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::HashMap;
 use datafusion::common::hash_utils::{RandomState, create_hashes};
@@ -120,7 +120,7 @@ impl TermEvaluator {
         let (numbers, new_rows) = known.number(ids)?;
         if !new_rows.is_empty() {
             let new_ids = take(ids, &new_rows, None)?;
-            known.push(self.expr.evaluate(&new_ids).await?);
+            known.push(self.expr.evaluate(&new_ids).await?)?;
         }
         let results = known.gather(&numbers)?;
 
@@ -178,15 +178,18 @@ impl RepeatEstimate {
 
 /// The results of object ids.
 struct KnownResults {
-    /// Numbers the distinct ids in the order in which they appear.
+    /// Numbers the distinct ids.
     ids: Box<dyn GroupValues>,
-    /// The chunk and the row that hold the result of each id.
+    /// The chunk and the row of the result of each id, by its number.
     locations: Vec<(usize, usize)>,
     chunks: Vec<ArrayRef>,
     chunks_size: usize,
 }
 
 impl KnownResults {
+    /// Shorter chunks are merged, as every chunk takes time and memory.
+    const MIN_CHUNK_LEN: usize = 1_024;
+
     fn try_new(id_field: &FieldRef) -> DFResult<Self> {
         let schema = Arc::new(Schema::new(vec![Arc::clone(id_field)]));
         Ok(Self {
@@ -205,29 +208,36 @@ impl KnownResults {
         self.ids.size() + self.locations.allocated_size() + self.chunks_size
     }
 
-    /// Returns the number of the id in each row, and the rows of the ids that are new.
+    /// Returns the number of the id in each row, and one row for each new id.
     fn number(&mut self, ids: &ArrayRef) -> DFResult<(Vec<usize>, UInt32Array)> {
-        let mut next_number = self.ids.len();
+        let known = self.len();
         let mut numbers = Vec::with_capacity(ids.len());
         self.ids.intern(&[Arc::clone(ids)], &mut numbers)?;
 
-        let mut new_rows = Vec::with_capacity(self.ids.len() - next_number);
+        let mut new_rows = vec![0; self.ids.len() - known];
         for (row, &number) in numbers.iter().enumerate() {
-            if number == next_number {
-                new_rows.push(row as u32);
-                next_number += 1;
+            if number >= known {
+                new_rows[number - known] = row as u32;
             }
         }
         Ok((numbers, new_rows.into()))
     }
 
     /// Adds the results of the new ids.
-    fn push(&mut self, results: ArrayRef) {
+    fn push(&mut self, mut results: ArrayRef) -> DFResult<()> {
+        let mut start = 0;
+        if let Some(last) = self.chunks.pop_if(|last| last.len() < Self::MIN_CHUNK_LEN) {
+            start = last.len();
+            self.chunks_size -= last.get_array_memory_size();
+            results = concat(&[&last, &results])?;
+        }
+
         let chunk = self.chunks.len();
         self.locations
-            .extend((0..results.len()).map(|row| (chunk, row)));
+            .extend((start..results.len()).map(|row| (chunk, row)));
         self.chunks_size += results.get_array_memory_size();
         self.chunks.push(results);
+        Ok(())
     }
 
     /// The results of the ids with the given `numbers`.
@@ -244,7 +254,9 @@ impl KnownResults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::array::{
+        FixedSizeBinaryArray, Int32Array, Int64Array, StringArray,
+    };
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
@@ -378,6 +390,38 @@ mod tests {
             let ids = (0..8_192).map(|row| Some(row % 10)).collect();
             assert_eq!(evaluator.evaluate(ids).await, 10);
             assert_eq!(evaluator.pool.reserved(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn collects_the_results_of_small_batches_in_few_chunks() {
+        let mut evaluator = CountingEvaluator::new();
+        assert_eq!(evaluator.evaluate(vec![Some(0); 10_000]).await, 1);
+
+        for id in 1..3_000 {
+            assert_eq!(evaluator.evaluate(vec![Some(id), Some(id / 2)]).await, 1);
+        }
+
+        assert_eq!(evaluator.evaluator.known.unwrap().chunks.len(), 3);
+    }
+
+    #[test]
+    fn numbers_ids_of_every_type() {
+        let binary = FixedSizeBinaryArray::try_from_iter([b"aa", b"bb", b"aa"].iter());
+        let ids: [ArrayRef; 3] = [
+            Arc::new(Int32Array::from(vec![7, 8, 7])),
+            Arc::new(Int64Array::from(vec![7, 8, 7])),
+            Arc::new(binary.unwrap()),
+        ];
+        for ids in ids {
+            let field = Arc::new(Field::new("id", ids.data_type().clone(), true));
+            let mut known = KnownResults::try_new(&field).unwrap();
+
+            let (numbers, new_rows) = known.number(&ids).unwrap();
+
+            assert_eq!(numbers, [0, 1, 0]);
+            let new_ids = take(&ids, &new_rows, None).unwrap();
+            assert_eq!(&new_ids, &ids.slice(0, 2));
         }
     }
 }
