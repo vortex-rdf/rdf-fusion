@@ -204,7 +204,9 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
 /// projections.
 ///
 /// [`DecodedExpressionPushdown`] is not part of DataFusion's list. It runs once the projections are
-/// in place, which determine what has to be decoded.
+/// in place, which determine what has to be decoded. It must run before the last filter pushdown,
+/// which removes the filters that DataFusion creates for `MIN` and `MAX` of a column if nothing uses
+/// them.
 fn create_default_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
     vec![
         Arc::new(OutputRequirements::new_add_mode()),

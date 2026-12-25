@@ -74,3 +74,33 @@ async fn test_aggregates_evaluate_their_arguments_while_decoding() {
             ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://example.org/price> ?price], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product, object@3 as price], file_type=parquet
     ");
 }
+
+/// For `MIN` and `MAX` of a column, DataFusion creates a filter that compares the rows with the
+/// current result. It cannot compare typed values. Hence, the optimizer must remove the filter.
+#[tokio::test]
+async fn test_min_evaluates_its_argument_while_decoding_several_partitions() {
+    let ctx = setup_products().await;
+    let query = "PREFIX : <http://example.org/>
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT (MIN(xsd:integer(xsd:string(?price))) AS ?min) WHERE {
+            { ?product :price ?price } UNION { ?product :price ?price }
+        }";
+
+    let solutions = ctx.query_solutions(query).await;
+
+    let min = solutions[0].get("min").cloned();
+    assert_eq!(min, Some(Term::from(Literal::from(0))));
+    let (_, physical) = ctx.get_query_plans(query).await;
+    assert_plan_snapshot!(physical, @"
+    ProjectionExec: expr=[ENC_PT(min@0) as min]
+      AggregateExec: mode=Final, gby=[], aggr=[MIN(xsd:integer(xsd:string(ENC_TF(price)))) as min]
+        CoalescePartitionsExec
+          AggregateExec: mode=Partial, gby=[], aggr=[MIN(xsd:integer(xsd:string(ENC_TF(price)))) as min]
+            DecodeObjectIdsExec: projections=[xsd:integer(xsd:string(ENC_TF(decode(price))))]
+              UnionExec
+                ProjectionExec: expr=[price@1 as price]
+                  ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://example.org/price> ?price], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product, object@3 as price], file_type=parquet
+                ProjectionExec: expr=[price@1 as price]
+                  ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://example.org/price> ?price], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product, object@3 as price], file_type=parquet
+    ");
+}
