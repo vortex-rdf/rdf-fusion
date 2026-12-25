@@ -11,6 +11,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use rdf_fusion_common::DFResult;
 use rdf_fusion_physical::object_id::exec::DecodeObjectIdsExec;
+use std::iter::zip;
 use std::sync::Arc;
 
 /// Moves the conditions of filters and the arguments of aggregates into the [`DecodeObjectIdsExec`]
@@ -148,37 +149,35 @@ fn push_down(
     exprs: &mut Vec<Arc<dyn PhysicalExpr>>,
     needed: &HashSet<usize>,
 ) -> DFResult<Option<DecodeObjectIdsExec>> {
-    let mut optimized = None;
+    let columns = exprs.iter().map(collect_columns).collect::<Vec<_>>();
+    let mut moved = Vec::new();
     for index in 0..decode.schema().fields().len() {
-        let mut users = exprs
-            .iter()
-            .filter(|expr| collect_columns(expr).iter().any(|c| c.index() == index));
-        let Some(expr) = users.next().cloned() else {
-            continue;
-        };
-        if needed.contains(&index)
-            || users.any(|user| user.as_ref() != expr.as_ref())
-            || collect_columns(&expr).len() > 1
-            || expr.is::<Column>()
-            || is_volatile(&expr)
+        let mut users = zip(&*exprs, &columns)
+            .filter(|(_, columns)| columns.iter().any(|column| column.index() == index));
+        if let Some((expr, columns)) = users.next()
+            && decode.is_decoded(index)
+            && !needed.contains(&index)
+            && users.all(|(user, _)| user.as_ref() == expr.as_ref())
+            && columns.len() == 1
+            && !expr.is::<Column>()
+            && !is_volatile(expr)
         {
-            continue;
+            moved.push((index, Arc::clone(expr)));
         }
-
-        let input = optimized.as_ref().unwrap_or(decode);
-        let Some(input) = input.with_evaluated_column(index, Arc::clone(&expr))? else {
-            continue;
-        };
-        let result = Column::new(input.schema().field(index).name(), index);
-        let result = Arc::new(result) as Arc<dyn PhysicalExpr>;
-        for user in exprs.iter_mut() {
-            if user.as_ref() == expr.as_ref() {
-                *user = Arc::clone(&result);
-            }
-        }
-        optimized = Some(input);
     }
-    Ok(optimized)
+    if moved.is_empty() {
+        return Ok(None);
+    }
+
+    let decode = decode.with_evaluated_columns(&moved)?;
+    for (index, moved) in moved {
+        let result = Column::new(decode.schema().field(index).name(), index);
+        let result = Arc::new(result) as Arc<dyn PhysicalExpr>;
+        for expr in exprs.iter_mut().filter(|e| e.as_ref() == moved.as_ref()) {
+            *expr = Arc::clone(&result);
+        }
+    }
+    Ok(Some(decode))
 }
 
 #[cfg(test)]

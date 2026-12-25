@@ -6,7 +6,9 @@ use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion::common::{ColumnStatistics, Statistics, assert_eq_or_internal_err};
+use datafusion::common::{
+    ColumnStatistics, Statistics, assert_eq_or_internal_err, internal_err,
+};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -228,33 +230,39 @@ impl DecodeObjectIdsExec {
         }
     }
 
-    /// This operator with `expr` in place of the output column `index`, or `None` if it does not
-    /// decode that column. `expr` must not refer to any other output column.
-    pub fn with_evaluated_column(
-        &self,
-        index: usize,
-        expr: Arc<dyn PhysicalExpr>,
-    ) -> DFResult<Option<Self>> {
-        let ObjectIdDecodingExecProjection::Decode { source_column, .. } =
-            &self.projections[index]
-        else {
-            return Ok(None);
-        };
+    /// Whether the output column `index` contains decoded terms.
+    pub fn is_decoded(&self, index: usize) -> bool {
+        matches!(
+            self.projections[index],
+            ObjectIdDecodingExecProjection::Decode { .. }
+        )
+    }
 
-        let target_column = fmt_sql(expr.as_ref()).to_string();
-        let decoded = PhysicalColumn::new(&format!("decode({source_column})"), 0);
+    /// This operator with each of the `exprs` in place of the decoded output column that it is
+    /// listed with, which must be the only output column that the expression refers to.
+    pub fn with_evaluated_columns(
+        &self,
+        exprs: &[(usize, Arc<dyn PhysicalExpr>)],
+    ) -> DFResult<Self> {
         let mut projections = self.projections.clone();
-        projections[index] = ObjectIdDecodingExecProjection::Evaluate {
-            source_column: source_column.clone(),
-            target_column,
-            expr: replace_columns(expr, &(Arc::new(decoded) as _))?,
-        };
+        for (index, expr) in exprs {
+            let ObjectIdDecodingExecProjection::Decode { source_column, .. } =
+                &projections[*index]
+            else {
+                return internal_err!("Output column {index} is not decoded");
+            };
+            let decoded = PhysicalColumn::new(&format!("decode({source_column})"), 0);
+            projections[*index] = ObjectIdDecodingExecProjection::Evaluate {
+                source_column: source_column.clone(),
+                target_column: fmt_sql(expr.as_ref()).to_string(),
+                expr: replace_columns(Arc::clone(expr), &(Arc::new(decoded) as _))?,
+            };
+        }
         Self::try_new(
             Arc::clone(&self.input),
             projections,
             Arc::clone(&self.decoding_udf),
         )
-        .map(Some)
     }
 }
 
@@ -753,7 +761,7 @@ mod tests {
             lit("9"),
             &schema,
         );
-        let exec = exec.with_evaluated_column(0, is_nine.unwrap()).unwrap();
+        let exec = exec.with_evaluated_columns(&[(0, is_nine.unwrap())]);
         let exec = Arc::new(exec.unwrap()) as Arc<dyn ExecutionPlan>;
 
         assert_eq!(
@@ -782,7 +790,8 @@ mod tests {
         let exec = decode_exec(three_rows());
         let kept = col("kept", &exec.schema()).unwrap();
 
-        assert!(exec.with_evaluated_column(1, kept).unwrap().is_none());
+        assert!(exec.is_decoded(0) && !exec.is_decoded(1));
+        assert!(exec.with_evaluated_columns(&[(1, kept)]).is_err());
     }
 
     #[test]
