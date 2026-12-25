@@ -1,5 +1,6 @@
+use crate::object_id::gather::gather;
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array};
-use datafusion::arrow::compute::{interleave, take};
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::HashMap;
 use datafusion::common::hash_utils::{RandomState, create_hashes};
@@ -236,7 +237,7 @@ impl KnownResults {
             .iter()
             .map(|&number| self.locations[number])
             .collect::<Vec<_>>();
-        Ok(interleave(&chunks, &locations)?)
+        gather(&chunks, &locations)
     }
 }
 
