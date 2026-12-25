@@ -10,7 +10,7 @@ use rdf_fusion::storage::rdf_files::RdfFileScanOptions;
 use rdf_fusion::storage::vortex::VortexOpenMode;
 use rdf_fusion::store::Store;
 use rdf_fusion_testsuite::store_factories::vortex_store_from_quads;
-use vortex_rdf_core::IndexType;
+use vortex_rdf_core::{IndexType, TermPredicate, Verdict};
 
 const DATA_TRIG: &str = r#"
 @prefix ex: <http://ex/> .
@@ -236,4 +236,115 @@ async fn counts_come_from_the_statistics_of_whole_views() {
             }
         }
     }
+}
+
+/// Terms of every kind that a FILTER may see.
+const FILTER_TERMS: [&str; 31] = [
+    "<http://ex/5>",
+    "_:b5",
+    "\"\"",
+    "\"5\"",
+    "\"abc\"",
+    "\"bcd\"",
+    "\"5\"@en",
+    "\"abc\"@en",
+    "\"abc\"@en-us",
+    "\"abc\"@de",
+    "\"5\"^^<http://ex/type>",
+    "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"05\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"-7\"^^<http://www.w3.org/2001/XMLSchema#int>",
+    "\"5.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+    "\"5.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+    "\"5e0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+    "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+    "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#double>",
+    "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+    "\"2025-12-25\"^^<http://www.w3.org/2001/XMLSchema#date>",
+    "\"2025-12-25T10:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+    "\"P1D\"^^<http://www.w3.org/2001/XMLSchema#duration>",
+    // The lexical forms of these are not valid for their datatypes.
+    "\"abc\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    "\"5.5\"^^<http://www.w3.org/2001/XMLSchema#int>",
+    "\"\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+    "\"abc\"^^<http://www.w3.org/2001/XMLSchema#double>",
+    "\"abc\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+    "\"2025-13-01\"^^<http://www.w3.org/2001/XMLSchema#date>",
+    "\"2025-12-25\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+    "\"abc\"^^<http://www.w3.org/2001/XMLSchema#duration>",
+];
+
+/// The kind and the argument of a [`TermPredicate`], and the same condition in SPARQL.
+const FILTERS: [(&str, &str, &str); 25] = [
+    ("is_literal", "", "isLiteral(?o)"),
+    ("is_iri", "", "isIRI(?o)"),
+    ("is_blank", "", "isBlank(?o)"),
+    (
+        "datatype",
+        "http://www.w3.org/2001/XMLSchema#integer",
+        "DATATYPE(?o) = xsd:integer",
+    ),
+    (
+        "datatype",
+        "http://www.w3.org/2001/XMLSchema#string",
+        "DATATYPE(?o) = xsd:string",
+    ),
+    ("lang", "en", "LANG(?o) = \"en\""),
+    ("lang", "", "LANG(?o) = \"\""),
+    ("lang_matches", "en", "LANGMATCHES(LANG(?o), \"en\")"),
+    ("lang_matches", "*", "LANGMATCHES(LANG(?o), \"*\")"),
+    ("num_eq", "5", "?o = 5"),
+    ("num_ne", "5", "?o != 5"),
+    ("num_ne", "5", "5 != ?o"),
+    ("num_ne", "5", "?o NOT IN (5)"),
+    ("num_lt", "5", "?o < 5"),
+    ("num_le", "5", "?o <= 5"),
+    ("num_gt", "5.0", "?o > 5.0"),
+    ("num_ge", "5e0", "?o >= 5e0"),
+    ("contains", "\"b\"", "CONTAINS(?o, \"b\")"),
+    ("contains", "\"b\"@en", "CONTAINS(?o, \"b\"@en)"),
+    ("strstarts", "\"a\"", "STRSTARTS(?o, \"a\")"),
+    ("strstarts", "\"a\"@en", "STRSTARTS(?o, \"a\"@en)"),
+    ("strends", "\"c\"", "STRENDS(?o, \"c\")"),
+    ("strends", "\"c\"@en", "STRENDS(?o, \"c\"@en)"),
+    ("regex", "^ab", "REGEX(?o, \"^ab\")"),
+    ("regex", "5", "REGEX(?o, \"5\")"),
+];
+
+/// Before the store can decide a FILTER by itself, both must agree on every term that
+/// [`TermPredicate`] decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filters_agree_with_the_predicates_of_vortex_rdf() {
+    let data = FILTER_TERMS
+        .iter()
+        .enumerate()
+        .map(|(i, term)| format!("<http://ex/s{i}> <http://ex/p> {term} .\n"))
+        .collect::<String>();
+    let (vortex, _) = stores(&data, 1, VortexOpenMode::FileBacked).await;
+
+    let mut disagreements = Vec::new();
+    for (kind, arg, filter) in FILTERS {
+        let kept = answers(
+            &vortex,
+            &format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                SELECT ?s {{ ?s <http://ex/p> ?o FILTER({filter}) }}"
+            ),
+        )
+        .await;
+        let predicate = TermPredicate::parse(kind, arg).unwrap();
+        for (i, term) in FILTER_TERMS.iter().enumerate() {
+            let is_kept = kept.contains(&format!("?s=<http://ex/s{i}>"));
+            match predicate.eval(term) {
+                Verdict::True if !is_kept => {
+                    disagreements.push(format!("{filter} drops {term}"));
+                }
+                Verdict::False if is_kept => {
+                    disagreements.push(format!("{filter} keeps {term}"));
+                }
+                Verdict::True | Verdict::False | Verdict::Unknown => {}
+            }
+        }
+    }
+    assert!(disagreements.is_empty(), "{disagreements:#?}");
 }
