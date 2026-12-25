@@ -30,14 +30,7 @@ async fn sparql10_w3c_query_syntax_testsuite() -> Result<()> {
 }
 
 /// Contains tests that are not yet supported by RDF Fusion
-const UNSUPPORTED_SPARQL10_TESTS: [&str; 14] = [
-    // Testing equality of illegal literals ("xyz"^^<http://www.w3.org/2001/XMLSchema#integer>)
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-07",
-    //Simple literal vs xsd:string. We apply RDF 1.1
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-08",
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-10",
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-11",
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#open-eq-12",
+const UNSUPPORTED_SPARQL10_TESTS: [&str; 9] = [
     // We use XSD 1.1 equality on dates
     "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/open-world/manifest#date-2",
     // We choose to simplify first the nested group patterns in OPTIONAL

@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
 };
 
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::kernels::cmp::eq;
+use datafusion::arrow::compute::kernels::cmp::{eq, not_distinct};
 use datafusion::arrow::compute::{
     and, cast, filter, is_not_null, is_null, not, nullif, or,
 };
@@ -357,7 +357,8 @@ impl StringFamilyArray {
         let res = kernel(values, other_values)?;
 
         let is_rhs_lang_null = is_null(other_languages)?;
-        let is_lang_eq = eq(languages, other_languages)?;
+        // In contrast to `eq`, this is false (and not null) if only the pattern has a language tag.
+        let is_lang_eq = not_distinct(languages, other_languages)?;
         let compatibility_mask = or(&is_rhs_lang_null, &is_lang_eq)?;
 
         let final_res = nullif(&res, &not(&compatibility_mask)?)?;

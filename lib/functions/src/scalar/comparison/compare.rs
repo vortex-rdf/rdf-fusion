@@ -172,16 +172,18 @@ impl ScalarUDFImpl for CompareSparqlUdf {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let args = ScalarSparqlFunctionArgs::try_from_args(&args, &self.encodings)?;
-        let op = self.op;
 
         let result = match args.downcast_arrays() {
-            Some(DowncastEncodingArgs::TypedFamily(tf_args)) => tf_args
-                .map_binary_comparison(move |ord| op.matches_ordering(ord))?
-                .into_array_ref(),
+            Some(DowncastEncodingArgs::TypedFamily(tf_args)) => match self.op {
+                CompareOperator::Equal => tf_args.map_binary_equality()?,
+                op => {
+                    tf_args.map_binary_comparison(move |ord| op.matches_ordering(ord))?
+                }
+            },
             _ => exec_err!("Comparison is only supported for TypedFamily encoding")?,
         };
 
-        Ok(ColumnarValue::Array(result))
+        Ok(ColumnarValue::Array(result.into_array_ref()))
     }
 }
 
@@ -214,7 +216,7 @@ mod tests {
         | {rdf-fusion.null=}                                                                           | {rdf-fusion.null=}                                                                           | {rdf-fusion.null=}             |
         | {rdf-fusion.null=}                                                                           | {rdf-fusion.numeric={integer=10}}                                                            | {rdf-fusion.null=}             |
         | {rdf-fusion.iri=http://example.com/test}                                                     | {rdf-fusion.iri=http://example.com/test}                                                     | {rdf-fusion.boolean=true}      |
-        | {rdf-fusion.iri=http://example.com/test}                                                     | {rdf-fusion.blank-node=my-blank-node}                                                        | {rdf-fusion.null=}             |
+        | {rdf-fusion.iri=http://example.com/test}                                                     | {rdf-fusion.blank-node=my-blank-node}                                                        | {rdf-fusion.boolean=false}     |
         | {rdf-fusion.numeric={integer=10}}                                                            | {rdf-fusion.numeric={integer=10}}                                                            | {rdf-fusion.boolean=true}      |
         | {rdf-fusion.numeric={integer=10}}                                                            | {rdf-fusion.numeric={float=10.0}}                                                            | {rdf-fusion.boolean=true}      |
         | {rdf-fusion.numeric={float=10.0}}                                                            | {rdf-fusion.numeric={float=0.0}}                                                             | {rdf-fusion.boolean=false}     |
@@ -222,7 +224,7 @@ mod tests {
         | {rdf-fusion.strings={value: b1, language: }}                                                 | {rdf-fusion.strings={value: b1, language: }}                                                 | {rdf-fusion.boolean=true}      |
         | {rdf-fusion.strings={value: b1, language: }}                                                 | {rdf-fusion.strings={value: just a string, language: }}                                      | {rdf-fusion.boolean=false}     |
         | {rdf-fusion.strings={value: hello, language: en}}                                            | {rdf-fusion.strings={value: hello, language: en}}                                            | {rdf-fusion.boolean=true}      |
-        | {rdf-fusion.strings={value: hello, language: en}}                                            | {rdf-fusion.strings={value: b1, language: }}                                                 | {rdf-fusion.null=}             |
+        | {rdf-fusion.strings={value: hello, language: en}}                                            | {rdf-fusion.strings={value: b1, language: }}                                                 | {rdf-fusion.boolean=false}     |
         | {rdf-fusion.date-time={date_time_type: 0, value: 63808171200.000000000000000000, offset: 0}} | {rdf-fusion.date-time={date_time_type: 0, value: 63808171200.000000000000000000, offset: 0}} | {rdf-fusion.boolean=true}      |
         +----------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+--------------------------------+
         ");
@@ -360,7 +362,7 @@ mod tests {
         +-------------------------------------------------------------------------------------------------+-------------------------------------------------+
         | input                                                                                           | EQ(ENC_TF(?table?.input),ENC_TF(?table?.input)) |
         +-------------------------------------------------------------------------------------------------+-------------------------------------------------+
-        | {term_type: 2, value: xyz, data_type: http://www.w3.org/2001/XMLSchema#integer, language_tag: } | {rdf-fusion.null=}                              |
+        | {term_type: 2, value: xyz, data_type: http://www.w3.org/2001/XMLSchema#integer, language_tag: } | {rdf-fusion.boolean=true}                       |
         +-------------------------------------------------------------------------------------------------+-------------------------------------------------+
         ");
     }

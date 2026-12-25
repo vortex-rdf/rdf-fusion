@@ -13,7 +13,7 @@ pub use builder::*;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, UInt32Array, new_empty_array,
 };
-use datafusion::arrow::compute::{interleave, take};
+use datafusion::arrow::compute::{interleave, or, take};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::logical_expr::ColumnarValue;
@@ -132,50 +132,45 @@ impl TypedFamilyArgs {
     {
         let encoding = Arc::clone(self.encoding());
         self.map_children_tf_binary(move |lhs, rhs| {
-            if lhs.family().family_id() != rhs.family().family_id() {
-                return Ok(TypedFamilyArray::new_unchecked(
-                    Arc::clone(&encoding),
-                    encoding
-                        .create_null_array(lhs.number_rows)?
-                        .into_array_ref(),
-                ));
+            match lhs.compare(&rhs, &ordering_to_boolean) {
+                Some(result) => {
+                    encoding.create_array_from_family(BooleanFamilyArray::new(result))
+                }
+                None => encoding.create_null_array(lhs.number_rows),
             }
+        })
+    }
 
-            let family = lhs.family();
-            let comparator = family.comparator(
-                lhs.to_array_with_single_row_scalar(),
-                rhs.to_array_with_single_row_scalar(),
-            );
-
-            if let Some(comparator) = comparator {
-                let lhs_idx = match lhs.value_is_scalar() {
-                    true => vec![0; lhs.number_rows],
-                    false => (0..lhs.number_rows).collect(),
-                };
-                let rhs_idx = match rhs.value_is_scalar() {
-                    true => vec![0; rhs.number_rows],
-                    false => (0..rhs.number_rows).collect(),
-                };
-
-                let result = lhs_idx
-                    .into_iter()
-                    .zip(rhs_idx)
-                    .map(|(lhs, rhs)| comparator(lhs, rhs).map(&ordering_to_boolean))
-                    .collect::<BooleanArray>();
-                Ok(TypedFamilyArray::new_unchecked(
-                    Arc::clone(&encoding),
-                    encoding
-                        .create_array_from_family(BooleanFamilyArray::new(result))?
-                        .into_array_ref(),
-                ))
-            } else {
-                Ok(TypedFamilyArray::new_unchecked(
-                    Arc::clone(&encoding),
-                    encoding
-                        .create_null_array(lhs.to_array().len())?
-                        .into_array_ref(),
-                ))
+    /// Applies SPARQL's `=` to each row of the first two arrays.
+    ///
+    /// In contrast to [`Self::map_binary_comparison`], terms without an order can have a result.
+    /// An IRI, a blank node, or a literal with a language tag is not equal to any other term. Two
+    /// other literals might have the same value, which is an error (i.e., null).
+    ///
+    /// # Relevant Resources
+    /// - [SPARQL 1.1 - RDFterm-equal](https://www.w3.org/TR/sparql11-query/#func-RDFterm-equal)
+    pub fn map_binary_equality(&self) -> AResult<TypedFamilyArray> {
+        self.map_children_tf_binary(|lhs, rhs| {
+            let mut is_equal = lhs
+                .compare(&rhs, Ordering::is_eq)
+                .unwrap_or_else(|| BooleanArray::new_null(lhs.number_rows));
+            if is_equal.null_count() > 0 {
+                // Decides the rows without an order. Null if one of the terms is unbound.
+                let is_different = or(
+                    &lhs.is_only_equal_to_itself()?,
+                    &rhs.is_only_equal_to_itself()?,
+                )?;
+                is_equal = is_equal
+                    .iter()
+                    .zip(&is_different)
+                    .map(|(is_equal, is_different)| match is_different {
+                        Some(true) => Some(is_equal.unwrap_or(false)),
+                        _ => is_equal,
+                    })
+                    .collect();
             }
+            self.encoding()
+                .create_array_from_family(BooleanFamilyArray::new(is_equal))
         })
     }
 
@@ -487,6 +482,61 @@ impl TypedFamilyChild {
         }
     }
 
+    /// Compares each row with the same row of `other`. The result is null for terms without an
+    /// order, and [`None`] if no row can have one.
+    fn compare(
+        &self,
+        other: &Self,
+        ordering_to_boolean: impl Fn(Ordering) -> bool,
+    ) -> Option<BooleanArray> {
+        if self.family != other.family {
+            return None;
+        }
+
+        let comparator = self.family.comparator(
+            self.to_array_with_single_row_scalar(),
+            other.to_array_with_single_row_scalar(),
+        )?;
+        let lhs_idx = match self.value_is_scalar() {
+            true => vec![0; self.number_rows],
+            false => (0..self.number_rows).collect(),
+        };
+        let rhs_idx = match other.value_is_scalar() {
+            true => vec![0; other.number_rows],
+            false => (0..other.number_rows).collect(),
+        };
+
+        let result = lhs_idx
+            .into_iter()
+            .zip(rhs_idx)
+            .map(|(lhs, rhs)| comparator(lhs, rhs).map(&ordering_to_boolean))
+            .collect();
+        Some(result)
+    }
+
+    /// Returns for each row whether its term is certainly not equal to any other term. The result
+    /// is null for unbound rows.
+    fn is_only_equal_to_itself(&self) -> AResult<BooleanArray> {
+        let result = match self.downcast() {
+            DowncastTypedFamilyDatum::Null(_) => {
+                return Ok(BooleanArray::new_null(self.number_rows));
+            }
+            DowncastTypedFamilyDatum::Iri(_) | DowncastTypedFamilyDatum::BlankNode(_) => {
+                vec![true; self.number_rows]
+            }
+            DowncastTypedFamilyDatum::String(strings) => {
+                let languages = strings.get().1.language_array();
+                strings
+                    .indices_of_length(self.number_rows)?
+                    .into_iter()
+                    .map(|i| languages.is_valid(i))
+                    .collect()
+            }
+            _ => vec![false; self.number_rows],
+        };
+        Ok(BooleanArray::from(result))
+    }
+
     /// Converts all children to arrays and downcasts the result. This will expand literals to
     /// arrays.
     pub fn as_downcast_array(&self) -> DowncastTypedFamilyArray {
@@ -577,10 +627,13 @@ impl TypedFamilyChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plain_term::PlainTermArrayElementBuilder;
     use datafusion::arrow::array::{BooleanArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::util::pretty::pretty_format_columns;
+    use datafusion::common::ScalarValue;
     use insta::assert_snapshot;
+    use rdf_fusion_common::Term;
     use std::sync::Arc;
 
     #[test]
@@ -689,6 +742,85 @@ mod tests {
         +-----------------+
         "
         )
+    }
+
+    /// See `RDFterm-equal` in the SPARQL specification and the open-world tests of the W3C.
+    #[test]
+    fn test_map_binary_equality_of_terms_without_an_order() {
+        let iri = "<http://ex/a>";
+        let blank_node = "_:a";
+        let string = "\"a\"";
+        let [english, german] = ["\"a\"@en", "\"a\"@de"];
+        let [custom_a, custom_b] = ["\"a\"^^<http://ex/t>", "\"b\"^^<http://ex/t>"];
+        let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+        let ill_typed_a = "\"a\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+        let ill_typed_b = "\"b\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+        let unbound = "UNDEF";
+
+        let cases = [
+            // Different terms are not equal if one of them is no literal ...
+            (iri, blank_node, Some(false)),
+            (iri, string, Some(false)),
+            (iri, one, Some(false)),
+            (blank_node, english, Some(false)),
+            (blank_node, ill_typed_a, Some(false)),
+            // ... or has a language tag.
+            (english, string, Some(false)),
+            (english, german, Some(false)),
+            (english, one, Some(false)),
+            (english, custom_a, Some(false)),
+            (english, ill_typed_a, Some(false)),
+            // Other literals could have the same value.
+            (string, one, None),
+            (string, custom_a, None),
+            (string, ill_typed_a, None),
+            (one, ill_typed_a, None),
+            (custom_a, custom_b, None),
+            (ill_typed_a, ill_typed_b, None),
+            // They do if they are the same term.
+            (custom_a, custom_a, Some(true)),
+            (ill_typed_a, ill_typed_a, Some(true)),
+            (unbound, iri, None),
+            (unbound, english, None),
+            (unbound, unbound, None),
+        ];
+
+        for (left, right, expected) in cases {
+            for (left, right) in [(left, right), (right, left)] {
+                for left_arg in create_array_and_scalar(left) {
+                    for right_arg in create_array_and_scalar(right) {
+                        let args = vec![left_arg.clone(), right_arg];
+                        let result = TypedFamilyArgs::new_unchecked(1, args)
+                            .map_binary_equality()
+                            .unwrap();
+                        let result = result.effective_boolean_value().unwrap();
+                        assert_eq!(
+                            result.iter().next(),
+                            Some(expected),
+                            "{left} = {right}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Encodes the N-Triples `term` in both ways that it can be passed to a function.
+        fn create_array_and_scalar(
+            term: &str,
+        ) -> [EncodingDatum<TypedFamilyEncoding>; 2] {
+            let mut builder = PlainTermArrayElementBuilder::new();
+            match term {
+                "UNDEF" => builder.append_null(),
+                _ => builder.append_term(term.parse::<Term>().unwrap().as_ref()),
+            }
+            let encoding = create_dummy_encoding();
+            let array = encoding
+                .cast_from_plain_term_array(&builder.finish())
+                .unwrap();
+            let scalar = ScalarValue::try_from_array(array.inner(), 0).unwrap();
+            let scalar = encoding.try_new_scalar(scalar).unwrap();
+            [EncodingDatum::Array(array), EncodingDatum::Scalar(scalar)]
+        }
     }
 
     /// Helper function to create a dummy encoding for testing purposes.
