@@ -107,7 +107,7 @@ fn push_down_arguments(
     let needed = groups
         .iter()
         .chain(filters.iter().flatten())
-        .flat_map(|expr| collect_columns(expr))
+        .flat_map(collect_columns)
         .map(|column| column.index())
         .collect();
     let mut arguments = aggregates.iter().flat_map(|a| a.expressions()).collect();
@@ -283,20 +283,20 @@ mod tests {
     fn decodes_columns_that_the_output_or_another_condition_needs() {
         let a = compare(column("a"), Operator::Gt, lit("1"));
         let b = compare(column("b"), Operator::Gt, lit("2"));
-        insta::assert_snapshot!(optimize_filter([a.clone(), b.clone()], Some(&[1, 2])), @r"
+        insta::assert_snapshot!(optimize_filter([Arc::clone(&a), Arc::clone(&b)], Some(&[1, 2])), @r"
         FilterExec: a > 1@0 AND b@1 > 2, projection=[b@1, c@2]
           DecodeObjectIdsExec: projections=[decode(a) > 1, decode(b) as b, c]
             EmptyExec
         ");
 
-        insta::assert_snapshot!(optimize_filter([a.clone(), b.clone()], None), @r"
+        insta::assert_snapshot!(optimize_filter([Arc::clone(&a), Arc::clone(&b)], None), @r"
         FilterExec: a@0 > 1 AND b@1 > 2
           DecodeObjectIdsExec: projections=[decode(a) as a, decode(b) as b, c]
             EmptyExec
         ");
 
         let ab = compare(column("a"), Operator::Eq, column("b"));
-        insta::assert_snapshot!(optimize_filter([a, b, ab.clone()], Some(&[2])), @r"
+        insta::assert_snapshot!(optimize_filter([a, b, Arc::clone(&ab)], Some(&[2])), @r"
         FilterExec: a@0 > 1 AND b@1 > 2 AND a@0 = b@1, projection=[c@2]
           DecodeObjectIdsExec: projections=[decode(a) as a, decode(b) as b, c]
             EmptyExec

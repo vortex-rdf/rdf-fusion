@@ -538,6 +538,9 @@ impl ExecutionPlan for DecodeObjectIdsExec {
     }
 }
 
+/// The decoded batch, and the tasks for the next batch.
+type DecodedBatch = (RecordBatch, Vec<DecodeBatchTask>);
+
 pub struct DecodingStream {
     input: SendableRecordBatchStream,
     coalescer: BatchCoalescer,
@@ -549,8 +552,7 @@ pub struct DecodingStream {
     baseline_metrics: BaselineMetrics,
 
     // State machine for async processing
-    decoding_future:
-        Option<BoxFuture<'static, DFResult<(RecordBatch, Vec<DecodeBatchTask>)>>>,
+    decoding_future: Option<BoxFuture<'static, DFResult<DecodedBatch>>>,
     is_exhausted: bool,
 }
 
@@ -632,7 +634,7 @@ async fn decode_batch(
     schema_captured: Arc<Schema>,
     mut decode_tasks: Vec<DecodeBatchTask>,
     timer: Time,
-) -> DFResult<(RecordBatch, Vec<DecodeBatchTask>)> {
+) -> DFResult<DecodedBatch> {
     let timer = timer.timer();
     let mut final_arrays: Vec<ArrayRef> = Vec::with_capacity(decode_tasks.len());
 
