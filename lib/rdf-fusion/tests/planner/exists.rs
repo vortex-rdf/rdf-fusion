@@ -63,8 +63,8 @@ async fn test_not_exists_only_builds_on_products_of_the_outer_type() {
           ProjectionExec: expr=[product@0 as __inner__product, feature@1 as __inner__feature]
             ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://example.org/feature> ?feature], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product, object@3 as feature], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
         CrossJoinExec
-          FilterExec: EBV(GEQ(ENC_TF(price@1), 5:4:50)), projection=[product@0]
-            DecodeObjectIdsExec: projections=[product, decode(price) as price]
+          FilterExec: EBV(GEQ(ENC_TF(price), 5:4:50))@1, projection=[product@0]
+            DecodeObjectIdsExec: projections=[product, EBV(GEQ(ENC_TF(decode(price)), 5:4:50))]
               HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product@0, product@0)], projection=[product@0, price@2]
                 ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Type>], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product], file_type=parquet
                 ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?product <http://example.org/price> ?price], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as product, object@3 as price], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -1,3 +1,4 @@
+mod decoded_expression_pushdown;
 mod existence_join_selection;
 mod single_pass_projection_pushdown;
 mod skippable_aggregate_statistics;
@@ -8,6 +9,7 @@ mod skippable_limited_distinct_aggregation;
 mod skippable_optimize_aggregate_order;
 mod skippable_pushdown_sort;
 
+pub use decoded_expression_pushdown::DecodedExpressionPushdown;
 pub use existence_join_selection::ExistenceJoinSelection;
 pub use single_pass_projection_pushdown::SinglePassProjectionPushdown;
 pub use skippable_aggregate_statistics::SkippableAggregateStatistics;
@@ -137,21 +139,22 @@ fn create_default_datafusion_optimizers() -> Vec<OptimizerRuleRef> {
 
 /// Creates a list of physical optimizer rules based on the given `optimization_level`.
 ///
-/// All lists are subsets of DataFusion's default list ([`PhysicalOptimizer::new`]) in the same
-/// order.
+/// Apart from [`DecodedExpressionPushdown`], all lists are subsets of DataFusion's default list
+/// ([`PhysicalOptimizer::new`]) in the same order.
 ///
 /// - [`OptimizationLevel::None`] only runs the rules that are necessary for executing a query and
 ///   the sanity check.
 /// - [`OptimizationLevel::Default`] runs the subset of DataFusion's rules that can apply to the
-///   plans created for SPARQL queries.
-/// - [`OptimizationLevel::Full`] runs all of DataFusion's rules ([`PhysicalOptimizer::new`]).
+///   plans created for SPARQL queries, and [`DecodedExpressionPushdown`].
+/// - [`OptimizationLevel::Full`] runs all of DataFusion's rules ([`PhysicalOptimizer::new`]), and
+///   [`DecodedExpressionPushdown`].
 pub fn create_pyhsical_optimizer_rules(
     optimization_level: OptimizationLevel,
 ) -> Vec<PhysicalOptimizerRuleRef> {
     match optimization_level {
         OptimizationLevel::None => create_essential_physical_optimizers(),
         OptimizationLevel::Default => create_default_physical_optimizers(),
-        OptimizationLevel::Full => PhysicalOptimizer::new().rules,
+        OptimizationLevel::Full => create_full_physical_optimizers(),
     }
 }
 
@@ -199,6 +202,9 @@ fn create_essential_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
 /// and after it (as in [`PhysicalOptimizer::new`]), since the intermediate rules between
 /// DataFusion's two projection pushdown passes are omitted here and `LimitPushdown` passes through
 /// projections.
+///
+/// [`DecodedExpressionPushdown`] is not part of DataFusion's list. It runs once the projections are
+/// in place, which determine what has to be decoded.
 fn create_default_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
     vec![
         Arc::new(OutputRequirements::new_add_mode()),
@@ -213,9 +219,22 @@ fn create_default_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
         Arc::new(SkippableLimitPushdown::new()),
         Arc::new(SinglePassProjectionPushdown::new()),
         Arc::new(SkippablePushdownSort::new()),
+        Arc::new(DecodedExpressionPushdown::new()),
         Arc::new(EnsureCooperative::new()),
         Arc::new(SkippableFilterPushdown::new_post_optimization()),
     ]
+}
+
+/// The physical optimizer rules that are used by [`OptimizationLevel::Full`].
+fn create_full_physical_optimizers() -> Vec<PhysicalOptimizerRuleRef> {
+    let mut rules = PhysicalOptimizer::new().rules;
+    let ensure_cooperative = EnsureCooperative::new();
+    let position = rules
+        .iter()
+        .position(|rule| rule.name() == ensure_cooperative.name())
+        .unwrap_or(rules.len());
+    rules.insert(position, Arc::new(DecodedExpressionPushdown::new()));
+    rules
 }
 
 /// Returns whether the physical plan contains any operator of type `T`.

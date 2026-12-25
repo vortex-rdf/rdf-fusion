@@ -2,6 +2,7 @@ pub use crate::common::StoreTestContext;
 
 mod bgp;
 mod count;
+mod decoded_expressions;
 mod exists;
 mod memory;
 mod minus;

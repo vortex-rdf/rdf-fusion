@@ -16,7 +16,9 @@ use datafusion::physical_expr::expressions::{Column as PhysicalColumn, col};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::physical_expr::fmt_sql;
 use datafusion::physical_plan::coop::make_cooperative;
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::execution_plan::{
+    CardinalityEffect, apply_expression_roots,
+};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, Time,
 };
@@ -331,9 +333,13 @@ impl ExecutionPlan for DecodeObjectIdsExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
     ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        let evaluated = self.projections.iter().filter_map(|p| match p {
+            ObjectIdDecodingExecProjection::Evaluate { expr, .. } => Some(expr),
+            _ => None,
+        });
+        apply_expression_roots(evaluated, f)
     }
 
     fn with_new_children(
@@ -753,6 +759,13 @@ mod tests {
             ["DecodeObjectIdsExec: projections=[decode(id) = 9, other as kept]"]
         );
         assert_eq!(exec.schema().field(0).name(), "term = 9");
+        let mut reported = Vec::new();
+        let report = &mut |expr: &Arc<dyn PhysicalExpr>| {
+            reported.push(expr.to_string());
+            Ok(TreeNodeRecursion::Continue)
+        };
+        exec.apply_expressions(report).unwrap();
+        assert_eq!(reported, ["decode(id)@0 = 9"]);
         let batches = collect(exec, Arc::default()).await.unwrap();
         let is_nine = BooleanArray::from(vec![Some(false), None, Some(true)]);
         let kept = UInt32Array::from(vec![4, 5, 6]);
