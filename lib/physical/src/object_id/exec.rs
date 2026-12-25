@@ -29,7 +29,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
-    PlanProperties, StatisticsArgs,
+    Partitioning, PlanProperties, StatisticsArgs,
 };
 use futures::Stream;
 use futures::future::BoxFuture;
@@ -54,6 +54,33 @@ fn has_sort_below(plan: &Arc<dyn ExecutionPlan>) -> bool {
         return has_sort_below(children[0]);
     }
     false
+}
+
+/// Whether an operator can keep its properties if its input `a` is replaced with `b`.
+///
+/// Most optimizer rules that rewrite an input leave its properties alone, and comparing them is
+/// much cheaper than projecting them again. DataFusion's operators above can then keep theirs, too.
+fn have_same_properties(a: &dyn ExecutionPlan, b: &dyn ExecutionPlan) -> bool {
+    let (a, b) = (a.properties(), b.properties());
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+
+    let same_partitioning = match (&a.partitioning, &b.partitioning) {
+        // DataFusion never considers these equal.
+        (Partitioning::UnknownPartitioning(a), Partitioning::UnknownPartitioning(b)) => {
+            a == b
+        }
+        (a, b) => a == b,
+    };
+    let (a_eq, b_eq) = (&a.eq_properties, &b.eq_properties);
+    same_partitioning
+        && a.emission_type == b.emission_type
+        && a.boundedness == b.boundedness
+        && a_eq.schema() == b_eq.schema()
+        && a_eq.eq_group().has_same_classes(b_eq.eq_group())
+        && a_eq.oeq_class() == b_eq.oeq_class()
+        && a_eq.constraints() == b_eq.constraints()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,8 +386,16 @@ impl ExecutionPlan for DecodeObjectIdsExec {
             1,
             "DecodeObjectIdsExec wrong number of children"
         );
+        let input = children.swap_remove(0);
+        if have_same_properties(self.input.as_ref(), input.as_ref()) {
+            return Ok(Arc::new(Self {
+                input,
+                ..Self::clone(&self)
+            }));
+        }
+
         let mut new_plan = DecodeObjectIdsExec::try_new(
-            children.swap_remove(0),
+            input,
             self.projections.clone(),
             Arc::clone(&self.decoding_udf),
         )?;
@@ -669,11 +704,15 @@ mod tests {
     use datafusion::arrow::array::{BooleanArray, StringArray, UInt32Array};
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::common::ScalarValue;
-    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::memory::{DataSourceExec, MemorySourceConfig};
     use datafusion::execution::config::SessionConfig;
     use datafusion::logical_expr::{ColumnarValue, Operator, Volatility, create_udf};
     use datafusion::physical_expr::expressions::{binary, lit};
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+    use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::joins::CrossJoinExec;
+    use datafusion::physical_plan::union::UnionExec;
     use datafusion::physical_plan::{StatisticsContext, collect, displayable};
     use futures::StreamExt;
     use std::cell::Cell;
@@ -858,6 +897,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn keeps_its_properties_while_those_of_its_input_stay_the_same() {
+        let exec = decode_exec(three_rows()) as Arc<dyn ExecutionPlan>;
+        let with_input = |input: Arc<dyn ExecutionPlan>| {
+            replace_children_if_necessary(Arc::clone(&exec), vec![input]).unwrap()
+        };
+
+        let same = with_input(three_rows());
+        assert!(Arc::ptr_eq(same.properties(), exec.properties()));
+        assert!(!Arc::ptr_eq(same.children()[0], exec.children()[0]));
+
+        let input = three_rows();
+        let schema = input.schema();
+        let other = col("other", &schema).unwrap();
+        let by_other = LexOrdering::from([PhysicalSortExpr::new_default(other)]);
+        let rows = MemorySourceConfig::try_new(&[vec![]], schema, None)
+            .and_then(|source| source.try_with_sort_information(vec![by_other]));
+        let sorted = with_input(DataSourceExec::from_data_source(rows.unwrap()));
+        assert_eq!(sorted.output_ordering().unwrap().to_string(), "kept@1 ASC");
+
+        let is_five = binary(
+            col("other", &three_rows().schema()).unwrap(),
+            Operator::Eq,
+            lit(5u32),
+            &three_rows().schema(),
+        );
+        let filter = FilterExec::try_new(is_five.unwrap(), three_rows()).unwrap();
+        let constants = with_input(Arc::new(filter))
+            .equivalence_properties()
+            .constants();
+        assert_eq!(constants[0].expr.to_string(), "kept@1");
+
+        let union = UnionExec::try_new(vec![three_rows(), three_rows()]).unwrap();
+        assert_eq!(with_input(union).output_partitioning().partition_count(), 2);
     }
 
     #[test]
