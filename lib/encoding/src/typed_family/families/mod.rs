@@ -195,7 +195,8 @@ pub trait TypedFamily: Debug + Send + Sync + 'static {
     /// Returns a [`NullBuffer`] and a dense family array from the given [`PlainTermArray`].
     ///
     /// If an element cannot be encoded in this family (e.g., wrong data type), the function should error.
-    /// If the string representation is invalid, the resulting element should be null.
+    /// If the string representation is invalid, the resulting element should be null. The encoding
+    /// then keeps the literal in the [`UnknownFamily`].
     fn create_array_from_plain_term(array: &PlainTermArray) -> AResult<Self::Array>;
 }
 

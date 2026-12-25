@@ -15,6 +15,9 @@ use std::sync::{Arc, LazyLock};
 /// A catch-all family for literals that are not claimed by any other registered family. This
 /// represents the "unknown" literal types.
 ///
+/// It also contains the ill-typed literals of the other families, such as `"abc"^^xsd:integer`, as
+/// they have no value but are still RDF terms.
+///
 /// # Layout
 ///
 /// The layout of the unknown family is stored as a struct array with two fields:
