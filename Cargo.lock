@@ -5938,6 +5938,7 @@ dependencies = [
 name = "rdf-fusion-encoding"
 version = "0.4.0-dev"
 dependencies = [
+ "arrow-schema",
  "async-trait",
  "criterion",
  "datafusion",
@@ -6112,6 +6113,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "crc32fast",
  "criterion",
  "datafusion",
  "deltalake",
@@ -6130,6 +6132,7 @@ dependencies = [
  "rdf-fusion-storage",
  "rdf-fusion-storage-parquet",
  "redb",
+ "roaring",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -6137,6 +6140,8 @@ dependencies = [
  "tracing",
  "twox-hash",
  "url",
+ "uuid",
+ "z85",
 ]
 
 [[package]]
@@ -6157,6 +6162,7 @@ dependencies = [
  "rdf-fusion-extensions",
  "rdf-fusion-logical",
  "rdf-fusion-storage",
+ "roaring",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6244,6 +6250,7 @@ name = "rdf-fusion-web"
 version = "0.4.0-dev"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-extra",
  "axum-test",
@@ -6258,12 +6265,14 @@ dependencies = [
  "rdf-fusion",
  "serde",
  "serde_html_form",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tower-http 0.7.1",
  "tracing",
+ "url",
  "utoipa",
  "utoipa-axum",
  "utoipa-swagger-ui",
@@ -6938,6 +6947,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f09c93c55f9a2b8dab75738a83c771231c5f408af65b8657433fe5bc93cc76cb"
 dependencies = [
+ "cc",
  "cmake",
 ]
 

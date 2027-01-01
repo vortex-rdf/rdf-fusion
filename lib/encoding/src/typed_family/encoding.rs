@@ -7,7 +7,7 @@ use crate::typed_family::{
     FamilyArray, NullFamilyArray, TypeClaim, TypedFamily, TypedFamilyArray,
 };
 use crate::typed_family::{TypedFamilyArrayBuilder, TypedFamilyId, TypedFamilyScalar};
-use crate::{EncodingArray, EncodingName, TermEncoding};
+use crate::{EncodingArray, EncodingName, TermEncoding, TypedFamilyExtensionType};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, NullArray, UnionArray, new_empty_array,
 };
@@ -107,10 +107,10 @@ impl TypedFamilyEncoding {
             (TypeClaim::Iri, TypedFamilyEncoding::IRI_TYPE_ID),
             (TypeClaim::UnknownLiterals, (visited_family.len() - 1) as i8),
         ] {
-            if !visited_family.get_full(&claim).map_or_else(
-                || false,
-                |(idx, f_claim)| i as usize == idx && **f_claim == claim,
-            ) {
+            if !visited_family
+                .get_full(&claim)
+                .is_some_and(|(idx, f_claim)| i as usize == idx && **f_claim == claim)
+            {
                 return config_err!(
                     "family {}/{} must claim '{claim}'",
                     i + 1,
@@ -567,6 +567,7 @@ impl Default for TypedFamilyEncoding {
 impl TermEncoding for TypedFamilyEncoding {
     type Array = TypedFamilyArray;
     type Scalar = TypedFamilyScalar;
+    type ExtensionType = TypedFamilyExtensionType;
 
     fn name(&self) -> EncodingName {
         EncodingName::TypedFamily
@@ -574,6 +575,10 @@ impl TermEncoding for TypedFamilyEncoding {
 
     fn data_type(&self) -> &DataType {
         &self.data_type
+    }
+
+    fn extension_type(&self) -> Self::ExtensionType {
+        TypedFamilyExtensionType
     }
 
     fn try_new_array(self: &Arc<Self>, array: ArrayRef) -> DFResult<Self::Array> {

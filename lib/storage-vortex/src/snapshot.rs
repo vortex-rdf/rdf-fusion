@@ -189,7 +189,6 @@ mod tests {
     use rdf_fusion_common::{
         ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
     };
-    use rdf_fusion_encoding::QuadStorageEncoding;
     use rdf_fusion_extensions::storage::QuadStorage;
     use rdf_fusion_logical::quad_pattern::compute_quad_pattern_schema;
 
@@ -233,8 +232,10 @@ mod tests {
             "<http://ex/p>",
             "?o",
         );
-        let encoding: QuadStorageEncoding = fixture.storage.encoding();
-        let full = compute_quad_pattern_schema(&pattern, &encoding);
+        let full = compute_quad_pattern_schema(
+            &pattern,
+            fixture.storage.properties().encoding(),
+        );
         let plan = snapshot
             .scan_quad_pattern(&pattern, None, &state)
             .await

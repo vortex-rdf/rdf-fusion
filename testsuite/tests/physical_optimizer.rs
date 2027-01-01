@@ -20,7 +20,7 @@ use rdf_fusion::common::DFResult;
 use rdf_fusion::common::config::OptimizationLevel;
 use rdf_fusion::encoding::QuadStorageEncodingName;
 use rdf_fusion::execution::sparql::{
-    QueryOptions, create_optimizer_rules, create_pyhsical_optimizer_rules,
+    QueryOptions, create_optimizer_rules, create_physical_optimizer_rules,
 };
 use rdf_fusion::options::query_options_to_parser;
 use rdf_fusion_sparql_parser::parse_query;
@@ -214,7 +214,7 @@ impl FastPathAgreementTest {
             let optimizer_rules = create_optimizer_rules(context_view.clone(), level);
             let physical_optimizer_rules = wrap_with_verification(
                 level,
-                create_pyhsical_optimizer_rules(level),
+                create_physical_optimizer_rules(level),
                 &self.stats,
             );
 

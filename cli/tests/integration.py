@@ -66,7 +66,7 @@ def run(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
     result = subprocess.run(
         [str(BIN), *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=COMMAND_TIMEOUT_S,
     )
     if check and result.returncode != 0:
@@ -113,8 +113,13 @@ class Server:
         self.port = free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.query_url = f"{self.base_url}/repositories/default/query"
+        self.update_url = f"{self.base_url}/repositories/default/update"
         self.data_url = f"{self.base_url}/repositories/default/data"
-        self.log_file = tempfile.NamedTemporaryFile(prefix="rdf-fusion-serve-", suffix=".log")
+        self.optimize_url = f"{self.base_url}/repositories/default/optimize"
+        # Windows cannot open the file a second time (see `log`) if it is deleted automatically.
+        self.log_file = tempfile.NamedTemporaryFile(
+            prefix="rdf-fusion-serve-", suffix=".log", delete=False
+        )
         self.process = subprocess.Popen(
             [str(BIN), *storage.args("serve", "--bind", f"127.0.0.1:{self.port}", *args)],
             stdin=subprocess.DEVNULL,
@@ -137,6 +142,7 @@ class Server:
         self.process.kill()
         self.process.wait()
         self.log_file.close()
+        os.unlink(self.log_file.name)
 
     def wait_until_ready(self) -> None:
         deadline = time.monotonic() + SERVER_STARTUP_TIMEOUT_S
@@ -155,7 +161,7 @@ class Server:
         raise AssertionError(f"`rdf-fusion serve` did not become ready\n{self.log()}")
 
     def log(self) -> str:
-        return "--- server log ---\n" + Path(self.log_file.name).read_text(errors="replace")
+        return "--- server log ---\n" + Path(self.log_file.name).read_text(encoding="utf-8", errors="replace")
 
     def request(
         self,
@@ -178,6 +184,16 @@ class Server:
     def post_query(self, body: bytes, content_type: str, accept: str) -> tuple[int, str]:
         headers = {"Content-Type": content_type, "Accept": accept}
         return self.request(self.query_url, data=body, headers=headers)
+
+    def post_update(self, body: bytes, content_type: str) -> tuple[int, str]:
+        headers = {"Content-Type": content_type}
+        return self.request(self.update_url, data=body, headers=headers)
+
+    def post_optimize(self, mode: str | None = None) -> tuple[int, str]:
+        url = self.optimize_url
+        if mode is not None:
+            url = f"{url}?{urllib.parse.urlencode({'mode': mode})}"
+        return self.request(url, data=b"")
 
 
 def free_port() -> int:
@@ -233,6 +249,7 @@ class CommandTests(TempDirTestCase):
         storage = self.loaded_delta()
 
         storage.run("optimize")
+        storage.run("optimize", "--mode", "full")
 
         self.assertEqual(storage.query_count(COUNT_ALL), SPIDERMAN_QUADS + PARIS_QUADS)
 
@@ -242,7 +259,7 @@ class CommandTests(TempDirTestCase):
 
         storage.run("dump", str(dump), "--format", "nq", "--sort-by", "GSPO")
 
-        self.assertEqual(len(dump.read_text().splitlines()), SPIDERMAN_QUADS + PARIS_QUADS)
+        self.assertEqual(len(dump.read_text(encoding="utf-8").splitlines()), SPIDERMAN_QUADS + PARIS_QUADS)
         # Loading the dump into a new storage must yield the same data.
         other = Storage.delta(tempfile.mkdtemp(dir=self.dir))
         other.run("load", str(dump))
@@ -256,7 +273,7 @@ class CommandTests(TempDirTestCase):
             "dump", str(dump), "--graph", PARIS_GRAPH, "--triple-fallback", "ignore"
         )
 
-        self.assertEqual(len(dump.read_text().splitlines()), PARIS_QUADS)
+        self.assertEqual(len(dump.read_text(encoding="utf-8").splitlines()), PARIS_QUADS)
 
     def test_query_demo_parquet(self):
         storage = Storage.parquet(demo_data("spiderman.parquet"))
@@ -274,6 +291,160 @@ class CommandTests(TempDirTestCase):
         storage = Storage.parquet(demo_data("spiderman.parquet"))
 
         result = storage.run("query", "SELECT WHERE {", check=False)
+
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_delta_encoding_detection_and_mismatch(self):
+        # A string-encoded delta store is detected automatically when --encoding is omitted.
+        string_dir = tempfile.mkdtemp(dir=self.dir)
+        run(
+            [
+                "--storage-type",
+                "delta-quads",
+                "--location",
+                string_dir,
+                "--encoding",
+                "string",
+                "load",
+                demo_data("spiderman.ttl"),
+            ]
+        )
+        auto_open = run(
+            [
+                "--storage-type",
+                "delta-quads",
+                "--location",
+                string_dir,
+                "query",
+                COUNT_ALL,
+            ]
+        )
+        self.assertIn(str(SPIDERMAN_QUADS), auto_open.stdout)
+
+        # Opening with the matching encoding succeeds.
+        matching_open = run(
+            [
+                "--storage-type",
+                "delta-quads",
+                "--location",
+                string_dir,
+                "--encoding",
+                "string",
+                "query",
+                COUNT_ALL,
+            ]
+        )
+        self.assertIn(str(SPIDERMAN_QUADS), matching_open.stdout)
+
+        # Opening with a mismatched explicit encoding fails.
+        wrong_open = run(
+            [
+                "--storage-type",
+                "delta-quads",
+                "--location",
+                string_dir,
+                "--encoding",
+                "object-id",
+                "query",
+                COUNT_ALL,
+            ],
+            check=False,
+        )
+        self.assertNotEqual(wrong_open.returncode, 0)
+
+        # A default (object-id) delta store opens without --encoding and rejects --encoding string.
+        oid_storage = self.loaded_delta()
+        self.assertEqual(oid_storage.query_count(COUNT_ALL), SPIDERMAN_QUADS + PARIS_QUADS)
+        wrong_open = run(
+            [
+                "--storage-type",
+                "delta-quads",
+                "--location",
+                oid_storage.location,
+                "--encoding",
+                "string",
+                "query",
+                COUNT_ALL,
+            ],
+            check=False,
+        )
+        self.assertNotEqual(wrong_open.returncode, 0)
+
+    def test_parquet_encoding_detection_and_mismatch(self):
+        # Plain-term Parquet single file and dataset are detected automatically without --encoding.
+        for location in [
+            str(Path(self.dir, "plain.parquet")),
+            str(Path(self.dir, "plain-dataset")) + "/",
+        ]:
+            storage = Storage.parquet(location)
+            storage.run("--encoding", "plain-term", "load", demo_data("spiderman.ttl"))
+            self.assertEqual(storage.query_count(COUNT_ALL), SPIDERMAN_QUADS)
+            matching_open = storage.run("--encoding", "plain-term", "query", COUNT_ALL)
+            self.assertIn(str(SPIDERMAN_QUADS), matching_open.stdout)
+            wrong_open = storage.run("--encoding", "string", "query", COUNT_ALL, check=False)
+            self.assertNotEqual(wrong_open.returncode, 0)
+
+        # A default (string) Parquet file rejects --encoding plain-term.
+        string_storage = Storage.parquet(demo_data("spiderman.parquet"))
+        wrong_open = string_storage.run(
+            "--encoding", "plain-term", "query", COUNT_ALL, check=False
+        )
+        self.assertNotEqual(wrong_open.returncode, 0)
+
+    def test_update_delta(self):
+        storage = self.loaded_delta()
+
+        storage.run(
+            "update",
+            f'INSERT DATA {{ <{SPIDERMAN}> <http://xmlns.com/foaf/0.1/name> "Peter Parker" }}',
+        )
+        self.assertEqual(
+            storage.query_count(COUNT_ALL), SPIDERMAN_QUADS + PARIS_QUADS + 1
+        )
+        self.assertIn('"Peter Parker"', storage.run("query", SELECT_NAMES).stdout)
+
+        storage.run(
+            "update",
+            f'DELETE DATA {{ <{SPIDERMAN}> <http://xmlns.com/foaf/0.1/name> "Peter Parker" }}',
+        )
+        self.assertEqual(
+            storage.query_count(COUNT_ALL), SPIDERMAN_QUADS + PARIS_QUADS
+        )
+
+    def test_update_explain_analyze(self):
+        storage = self.loaded_delta()
+        update = (
+            f'DELETE {{ <{SPIDERMAN}> <http://xmlns.com/foaf/0.1/name> "Spiderman" }} '
+            f'INSERT {{ <{SPIDERMAN}> <http://xmlns.com/foaf/0.1/name> "Spider-Man" }} '
+            f'WHERE {{ <{SPIDERMAN}> <http://xmlns.com/foaf/0.1/name> "Spiderman" }}'
+        )
+
+        explain_stdout = storage.run("update", "--explain", update).stdout
+        self.assertIn("Execution Plan:", explain_stdout)
+        self.assertIn('"Spiderman"', storage.run("query", SELECT_NAMES).stdout)
+
+        analyze_stdout = storage.run("update", "--explain", "--analyze", update).stdout
+        self.assertIn("Execution Plan:", analyze_stdout)
+        self.assertIn("Execution Latency:", analyze_stdout)
+        self.assertIn('"Spider-Man"', storage.run("query", SELECT_NAMES).stdout)
+
+    def test_update_parquet_not_supported(self):
+        storage = Storage.parquet(demo_data("spiderman.parquet"))
+
+        result = storage.run(
+            "update",
+            "INSERT DATA { <http://example.org/s> <http://example.org/p> <http://example.org/o> }",
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not supported", result.stderr)
+        self.assertIn("read-only", result.stderr)
+
+    def test_invalid_update_fails(self):
+        storage = self.loaded_delta()
+
+        result = storage.run("update", "INSERT DATA {", check=False)
 
         self.assertNotEqual(result.returncode, 0)
 
@@ -309,6 +480,49 @@ class ServeTests(TempDirTestCase):
         with Server(Storage.parquet(demo_data("spiderman.parquet"))) as server:
             self.smoke_test_endpoint(server)
 
+            # Parquet storage is read-only, so SPARQL updates must be forbidden.
+            status, body = server.post_update(
+                b"CLEAR ALL", "application/sparql-update"
+            )
+            self.assertEqual(status, 403, f"{body}\n{server.log()}")
+
+    def test_serve_update_delta(self):
+        with Server(Storage("delta-quads", "memory:///")) as server:
+            # Direct POST update
+            status, body = server.post_update(
+                b'INSERT DATA { <http://example.org/s> <http://example.org/p> "direct" }',
+                "application/sparql-update",
+            )
+            self.assertEqual(status, 204, f"{body}\n{server.log()}")
+
+            # URL-encoded form POST update
+            status, body = server.post_update(
+                urllib.parse.urlencode(
+                    {
+                        "update": 'INSERT DATA { <http://example.org/s> <http://example.org/p> "form" }'
+                    }
+                ).encode(),
+                "application/x-www-form-urlencoded",
+            )
+            self.assertEqual(status, 204, f"{body}\n{server.log()}")
+
+            # Verify updates are visible via /query
+            status, body = server.get_query(
+                "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o } ORDER BY ?o",
+                "text/csv",
+            )
+            self.assertEqual(status, 200, f"{body}\n{server.log()}")
+            self.assertEqual(body.splitlines()[1:], ["direct", "form"])
+
+    def test_serve_read_only_forbids_update(self):
+        with Server(self.loaded_delta(), "--read-only") as server:
+            self.smoke_test_endpoint(server)
+
+            status, body = server.post_update(
+                b"CLEAR ALL", "application/sparql-update"
+            )
+            self.assertEqual(status, 403, f"{body}\n{server.log()}")
+
     @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "requires POSIX signals")
     def test_serve_stops_on_sigterm(self):
         with Server(Storage.parquet(demo_data("spiderman.parquet"))) as server:
@@ -326,11 +540,20 @@ class ServeTests(TempDirTestCase):
     def test_serve_memory_with_data_upload(self):
         with Server(Storage("delta-quads", "memory:///")) as server:
             status, body = server.request(
-                server.data_url,
+                f"{server.data_url}?optimize=none",
                 data=Path(demo_data("spiderman.ttl")).read_bytes(),
                 headers={"Content-Type": "text/turtle"},
             )
-            self.assertIn(status, (200, 204), f"{body}\n{server.log()}")
+            self.assertEqual(status, 204, f"{body}\n{server.log()}")
+
+            status, body = server.post_optimize()
+            self.assertEqual(status, 204, f"{body}\n{server.log()}")
+
+            status, body = server.post_optimize("full")
+            self.assertEqual(status, 204, f"{body}\n{server.log()}")
+
+            status, _ = server.post_optimize("invalid")
+            self.assertEqual(status, 400, server.log())
 
             self.smoke_test_endpoint(server)
 

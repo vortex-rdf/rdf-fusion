@@ -491,10 +491,10 @@ pub struct RedbObjectIdDictionaryTransaction {
 }
 
 /// Reads the term at `index` of a plain term array.
-fn term_at<'a>(
-    parts: &'a rdf_fusion_encoding::plain_term::PlainTermArrayParts<'a>,
+fn term_at(
+    parts: &rdf_fusion_encoding::plain_term::PlainTermArrayParts,
     index: usize,
-) -> RedbTerm<'a> {
+) -> RedbTerm<'_> {
     RedbTerm {
         term_type: parts.term_type.value(index),
         value: parts.value.value(index),

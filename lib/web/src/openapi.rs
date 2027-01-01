@@ -17,6 +17,13 @@ const OPENAPI_PATH: &str = "/openapi.json";
 
 pub const QUERY_EXAMPLE: &str = "SELECT * WHERE { ?s ?p ?o } LIMIT 10";
 
+pub const UPDATE_EXAMPLE: &str = r#"PREFIX ex: <http://example.org/>
+
+INSERT DATA {
+    ex:alice ex:name "Alice" ;
+        ex:knows ex:bob .
+}"#;
+
 pub const TURTLE_EXAMPLE: &str = r#"@prefix ex: <http://example.org/> .
 
 ex:alice ex:name "Alice" ;
@@ -57,6 +64,7 @@ pub const RDF_XML_EXAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     tags(
         (name = "Query", description = "Query the database with SPARQL"),
         (name = "Data", description = "Modify the database"),
+        (name = "Maintenance", description = "Maintain and optimize the database"),
     )
 )]
 pub struct ApiDoc;
@@ -71,6 +79,18 @@ pub struct QueryForm {
     /// The SPARQL query.
     #[schema(example = json!(QUERY_EXAMPLE))]
     query: String,
+}
+
+/// The form of an update operation.
+///
+/// This omits the optional parameters, as Swagger UI fills them with values (e.g., `string`) and
+/// sends them even if they are empty.
+#[derive(ToSchema)]
+#[allow(dead_code, reason = "Only used for the OpenAPI specification")]
+pub struct UpdateForm {
+    /// The SPARQL update.
+    #[schema(example = json!(UPDATE_EXAMPLE))]
+    update: String,
 }
 
 /// The media types of query results.

@@ -34,6 +34,7 @@ mod dump;
 
 use datafusion::error::DataFusionError;
 pub use dump::{DumpEncoding, RdfDumpOptions, TripleFallbackStrategy};
+pub use rdf_fusion_extensions::storage::OptimizeMode;
 
 use crate::error::{LoaderError, SerializerError};
 use crate::options::{query_options_to_parser, update_options_to_parser};
@@ -63,7 +64,9 @@ use rdf_fusion_encoding::{
 };
 use rdf_fusion_execution::results::{QuadStream, QueryResults, QuerySolutionStream};
 use rdf_fusion_execution::sparql::QueryEvaluationError;
-use rdf_fusion_execution::sparql::{QueryExplanation, QueryOptions, UpdateOptions};
+use rdf_fusion_execution::sparql::{
+    QueryExplanation, QueryOptions, UpdateExplanation, UpdateOptions,
+};
 use rdf_fusion_execution::{RdfFusionContext, RdfFusionContextBuilder};
 use rdf_fusion_extensions::storage::{
     QuadStorageGraphTarget, graph_target_to_plain_term_dataframe,
@@ -145,6 +148,11 @@ impl Store {
     /// Returns a reference to the underlying [`RdfFusionContext`].
     pub fn context(&self) -> &RdfFusionContext {
         &self.context
+    }
+
+    /// Returns whether the underlying storage of this store is read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.context.storage().properties().is_read_only()
     }
 
     /// Executes a [SPARQL](https://www.w3.org/TR/sparql11-query/) query.
@@ -445,10 +453,31 @@ impl Store {
         update: &str,
         options: UpdateOptions,
     ) -> Result<(), QueryEvaluationError> {
+        self.explain_update_opt(update, options, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Plans (and optionally executes) a [SPARQL 1.1 update](https://www.w3.org/TR/sparql11-update/)
+    /// with the given options and returns an [`UpdateExplanation`].
+    ///
+    /// When `analyze` is `false`, the update is planned without modifying the store.
+    /// When `analyze` is `true`, the update is executed and committed, and the returned
+    /// explanation includes execution metrics and latencies.
+    pub async fn explain_update_opt(
+        &self,
+        update: &str,
+        options: UpdateOptions,
+        analyze: bool,
+    ) -> Result<UpdateExplanation, QueryEvaluationError> {
         let parser_config = update_options_to_parser(&options).build();
         let update = parse_update(&self.context.create_view(), update, &parser_config)
             .map_err(|err| QueryEvaluationError::Parsing(Box::new(err)))?;
-        self.context.execute_update(&update, options).await
+        if analyze {
+            self.context.execute_update(&update, options).await
+        } else {
+            self.context.explain_update(&update, options).await
+        }
     }
 
     /// Loads a RDF file under into the store.
@@ -708,7 +737,7 @@ impl Store {
     /// ```
     pub async fn named_graphs(&self) -> Result<Vec<NamedOrBlankNode>, StorageError> {
         let state = self.context.session_context().state();
-        let storage_encoding = self.context.storage().encoding();
+        let storage_properties = self.context.storage().properties();
         let named_graphs = self
             .context
             .storage()
@@ -725,7 +754,7 @@ impl Store {
             let record_batch =
                 record_batch.map_err(|e| StorageError::Other(Box::new(e)))?;
             let column = &record_batch.columns()[0];
-            let plain_term_array = match &storage_encoding {
+            let plain_term_array = match storage_properties.encoding() {
                 QuadStorageEncoding::PlainTerm => PLAIN_TERM_ENCODING
                     .try_new_array(Arc::clone(column))
                     .map_err(|e| StorageError::Other(Box::new(e)))?,
@@ -787,7 +816,8 @@ impl Store {
     ) -> Result<bool, StorageError> {
         let state = self.context.session_context().state();
         let graph_name = graph_name.into();
-        let storage_encoding = self.context.storage().encoding();
+        let storage_properties = self.context.storage().properties();
+        let storage_encoding = storage_properties.encoding();
         let scalar = storage_encoding.try_encode_term(graph_name.into()).await?;
 
         let scalar = match scalar {
@@ -901,7 +931,7 @@ impl Store {
         graph: &QuadStorageGraphTarget,
     ) -> Result<(), StorageError> {
         let storage = self.context.storage();
-        let storage_encoding = storage.encoding();
+        let storage_properties = storage.properties();
 
         let transaction = storage
             .begin_transaction(&self.context.session_context().state())
@@ -910,7 +940,7 @@ impl Store {
 
         let df = graph_target_to_plain_term_dataframe(
             self.context.session_context(),
-            &storage_encoding,
+            storage_properties.encoding(),
             snapshot.as_ref(),
             graph,
         )
@@ -949,7 +979,7 @@ impl Store {
         graph: &QuadStorageGraphTarget,
     ) -> Result<bool, StorageError> {
         let storage = self.context.storage();
-        let storage_encoding = storage.encoding();
+        let storage_properties = storage.properties();
 
         let transaction = storage
             .begin_transaction(&self.context.session_context().state())
@@ -958,7 +988,7 @@ impl Store {
 
         let df = graph_target_to_plain_term_dataframe(
             self.context.session_context(),
-            &storage_encoding,
+            storage_properties.encoding(),
             snapshot.as_ref(),
             graph,
         )
@@ -969,13 +999,24 @@ impl Store {
         Ok(true)
     }
 
-    /// Optimizes the database for future workload.
+    /// Optimizes the database for future workloads using [`OptimizeMode::Auto`].
     ///
-    /// Useful to call after a batch upload or another similar operation. Usually
+    /// Useful to call after a batch upload or another similar operation. See
+    /// [`Self::optimize_with_mode`] to control the optimization strategy explicitly.
     pub async fn optimize(&self) -> Result<(), StorageError> {
+        self.optimize_with_mode(OptimizeMode::Auto).await
+    }
+
+    /// Optimizes the database for future workloads using the given [`OptimizeMode`].
+    ///
+    /// Useful to call after a batch upload or another similar operation.
+    pub async fn optimize_with_mode(
+        &self,
+        mode: OptimizeMode,
+    ) -> Result<(), StorageError> {
         self.context
             .storage()
-            .optimize(&self.context.session_context().state())
+            .optimize(&self.context.session_context().state(), mode)
             .await
     }
 

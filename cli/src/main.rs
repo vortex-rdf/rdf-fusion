@@ -1,5 +1,5 @@
 #![allow(clippy::print_stderr, clippy::cast_precision_loss, clippy::use_debug)]
-use crate::cli::{Args, Command};
+use crate::cli::{Args, Command, OptimizeModeArg};
 use anyhow::{Context, bail};
 use clap::Parser;
 use datafusion::datasource::object_store::ObjectStoreRegistry;
@@ -24,7 +24,7 @@ use rdf_fusion::execution::{
 use rdf_fusion::storage::delta::{DeltaQuadsStorageBuilder, LoadMode};
 use rdf_fusion::storage::parquet::ParquetQuadStorage;
 use rdf_fusion::storage::vortex::{VortexOpenMode, VortexQuadStorage};
-use rdf_fusion::store::Store;
+use rdf_fusion::store::{OptimizeMode, Store};
 use rdf_fusion_extensions::storage::QuadStorage;
 use std::env;
 use std::num::NonZeroUsize;
@@ -69,11 +69,11 @@ pub async fn main() -> anyhow::Result<()> {
         Command::Serve {
             bind,
             cors,
+            read_only,
             union_default_graph,
         } => {
             let store = create_store(&args).await?;
-            let read_only =
-                matches!(args.storage.storage_type, cli::QuadStorageType::Vortex);
+            let read_only = *read_only || store.is_read_only();
             commands::serve::serve(store, bind, read_only, *cors, *union_default_graph)
                 .await
         }
@@ -87,14 +87,12 @@ pub async fn main() -> anyhow::Result<()> {
 
             match args.storage.storage_type {
                 cli::QuadStorageType::Parquet => {
-                    let context = create_context_for_parquet_load(&args).await?;
+                    let context = create_context_for_parquet_load(&args)?;
                     let session_context = context.session_context().clone();
                     let context_view = context.create_view();
                     let sort_orders =
                         context.options().storage.parquet.sort_orders.clone();
-                    let encoding = QuadStorageEncodingName::from_str(
-                        args.storage.encoding_or_default(),
-                    )?;
+                    let encoding = resolve_default_encoding(&args.storage)?;
 
                     commands::load::load(
                         commands::load::LoadCommandType::Parquet {
@@ -122,9 +120,13 @@ pub async fn main() -> anyhow::Result<()> {
                 ),
             }
         }
-        Command::Optimize => {
+        Command::Optimize { mode } => {
             let store = create_store(&args).await?;
-            commands::optimize::optimize(store).await
+            let mode = match mode {
+                OptimizeModeArg::Auto => OptimizeMode::Auto,
+                OptimizeModeArg::Full => OptimizeMode::Full,
+            };
+            commands::optimize::optimize(store, mode).await
         }
         Command::Query {
             query,
@@ -133,6 +135,14 @@ pub async fn main() -> anyhow::Result<()> {
         } => {
             let store = create_store(&args).await?;
             commands::query::query(store, query.clone(), *explain, *analyze).await
+        }
+        Command::Update {
+            update,
+            explain,
+            analyze,
+        } => {
+            let store = create_store(&args).await?;
+            commands::update::update(store, update.clone(), *explain, *analyze).await
         }
         Command::Dump {
             output,
@@ -170,7 +180,7 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
 
     let runtime_env = build_runtime_env(args, &rdf_fusion_options)?;
 
-    let encoding = QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
+    let encoding = parse_encoding(&args.storage)?;
 
     let storage: Arc<dyn QuadStorage> = match args.storage.storage_type {
         cli::QuadStorageType::DeltaQuads => {
@@ -184,7 +194,7 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
             .await?
         }
         cli::QuadStorageType::Parquet => {
-            if matches!(encoding, QuadStorageEncodingName::ObjectId) {
+            if matches!(encoding, Some(QuadStorageEncodingName::ObjectId)) {
                 bail!("ObjectId encoding is not supported for Parquet storage");
             }
 
@@ -194,17 +204,20 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
                 .with_runtime_env(Arc::clone(&runtime_env))
                 .with_config(session_config.clone())
                 .build();
+            let mut builder = ParquetQuadStorage::builder(location)
+                .with_options(rdf_fusion_options.storage.parquet.clone());
+            if let Some(encoding) = encoding {
+                builder = builder.with_encoding(encoding);
+            }
             Arc::new(
-                ParquetQuadStorage::builder(location)
-                    .with_encoding(encoding)
-                    .with_options(rdf_fusion_options.storage.parquet.clone())
+                builder
                     .build(&loading_state)
                     .await
                     .context("Failed to create Parquet storage")?,
             )
         }
         cli::QuadStorageType::Vortex => {
-            if !matches!(encoding, QuadStorageEncodingName::ObjectId) {
+            if !matches!(encoding, None | Some(QuadStorageEncodingName::ObjectId)) {
                 bail!("the vortex storage only supports the object-id encoding");
             }
             let Ok(path) = location.to_file_path() else {
@@ -261,7 +274,7 @@ fn create_cli_session_config(location: &Url) -> anyhow::Result<SessionConfig> {
 /// Helper to create a `DeltaQuadsStorage` instance.
 async fn create_delta_storage(
     location: &Url,
-    encoding: QuadStorageEncodingName,
+    encoding: Option<QuadStorageEncodingName>,
     runtime_env: &Arc<RuntimeEnv>,
     session_config: &SessionConfig,
     rdf_fusion_options: &RdfFusionOptions,
@@ -283,50 +296,56 @@ async fn create_delta_storage(
         .with_config(session_config.clone())
         .build();
 
-    Ok(Arc::new(
-        DeltaQuadsStorageBuilder::new()
-            .with_log_store(log_store)
-            .with_load_mode(LoadMode::Load(Box::new(loading_state)))
-            .with_encoding(encoding)
-            .with_log_max_age(rdf_fusion_options.storage.delta.log_max_age)
-            .build()
-            .await?,
-    ))
+    let mut builder = DeltaQuadsStorageBuilder::new()
+        .with_log_store(log_store)
+        .with_load_mode(LoadMode::Load(Box::new(loading_state)))
+        .with_log_max_age(rdf_fusion_options.storage.delta.log_max_age);
+    if let Some(encoding) = encoding {
+        builder = builder.with_encoding(encoding);
+    }
+
+    Ok(Arc::new(builder.build().await?))
 }
 
-/// HACK: Creates a dummy RdfFusionContext for Parquet loading because we cannot create an empty
-/// Parquet store, so we set up a dummy DeltaQuads store inside an in-memory object store.
-async fn create_context_for_parquet_load(
-    args: &Args,
-) -> anyhow::Result<RdfFusionContext> {
-    let mut session_config = session_config_from_env_for_rdf_fusion()?;
+/// Parses the optional `--encoding` CLI argument.
+fn parse_encoding(
+    storage: &cli::StorageConfigArgs,
+) -> anyhow::Result<Option<QuadStorageEncodingName>> {
+    storage
+        .encoding
+        .as_deref()
+        .map(QuadStorageEncodingName::from_str)
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Resolves the storage encoding from CLI arguments, defaulting to `object-id` for `delta-quads`
+/// and `string` for `parquet` when not provided.
+fn resolve_default_encoding(
+    storage: &cli::StorageConfigArgs,
+) -> anyhow::Result<QuadStorageEncodingName> {
+    match (parse_encoding(storage)?, &storage.storage_type) {
+        (Some(encoding), _) => Ok(encoding),
+        (None, cli::QuadStorageType::DeltaQuads | cli::QuadStorageType::Vortex) => {
+            Ok(QuadStorageEncodingName::ObjectId)
+        }
+        (None, cli::QuadStorageType::Parquet) => Ok(QuadStorageEncodingName::String),
+    }
+}
+
+/// Creates an [`RdfFusionContext`] backed by an in-memory quad storage for loading RDF files into
+/// Parquet.
+fn create_context_for_parquet_load(args: &Args) -> anyhow::Result<RdfFusionContext> {
     let rdf_fusion_options = RdfFusionOptions::from_env()?;
     let runtime_env = build_runtime_env(args, &rdf_fusion_options)?;
-    session_config
-        .options_mut()
-        .extensions
-        .insert(rdf_fusion_options.clone());
-    let encoding = QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
+    let encoding = resolve_default_encoding(&args.storage)?;
 
     if matches!(encoding, QuadStorageEncodingName::ObjectId) {
         bail!("ObjectId encoding is not supported for Parquet storage");
     }
 
-    // Register a dummy in-memory location for Delta lake storage setup
-    let dummy_location = Url::parse("memory:///temp/").unwrap();
-    runtime_env.register_object_store(&dummy_location, Arc::new(InMemory::new()));
-
-    let storage = create_delta_storage(
-        &dummy_location,
-        encoding,
-        &runtime_env,
-        &session_config,
-        &rdf_fusion_options,
-    )
-    .await?;
-
     let context = RdfFusionContextBuilder::new()
-        .with_storage(storage)
+        .in_memory()
         .with_runtime_env(Some(runtime_env))
         .build()
         .context("Failed to create RDF Fusion Context")?;
@@ -344,7 +363,11 @@ fn is_remote_location(location: &Url) -> bool {
 /// If the location is a URL (other than `file://`), it is returned as is.
 /// If the location is a local file path or a `file://` URL, it is resolved to an absolute `file://` URL.
 fn resolve_location(location: &str) -> anyhow::Result<String> {
-    let stripped = location.strip_prefix("file://").unwrap_or(location);
+    let stripped = match location.strip_prefix("file://") {
+        Some(path) if cfg!(windows) => strip_slash_before_drive(path),
+        Some(path) => path,
+        None => location,
+    };
     if location.contains("://") && !location.starts_with("file://") {
         Ok(location.to_owned())
     } else {
@@ -362,6 +385,15 @@ fn resolve_location(location: &str) -> anyhow::Result<String> {
             url.push('/');
         }
         Ok(url)
+    }
+}
+
+/// Removes the leading `/` of the path of a `file://` URL if it is followed by a Windows drive letter
+/// (e.g., `/C:/dataset` -> `C:/dataset`), as Windows would otherwise not treat the path as absolute.
+fn strip_slash_before_drive(path: &str) -> &str {
+    match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &path[1..],
+        _ => path,
     }
 }
 
@@ -419,8 +451,7 @@ fn storage_cache_memory(
         .context("Invalid object store URL")?;
     let memory = match args.storage.storage_type {
         cli::QuadStorageType::DeltaQuads => {
-            let encoding =
-                QuadStorageEncodingName::from_str(args.storage.encoding_or_default())?;
+            let encoding = resolve_default_encoding(&args.storage)?;
             let object_id_cache = match encoding {
                 QuadStorageEncodingName::ObjectId => {
                     options.storage.delta.object_id_cache_memory()
@@ -639,6 +670,23 @@ mod tests {
         assert_eq!(
             resolve_location("s3a://bucket/dataset/").unwrap(),
             "s3a://bucket/dataset/"
+        );
+    }
+
+    #[test]
+    fn strip_slash_before_drive_only_changes_drive_paths() {
+        assert_eq!(strip_slash_before_drive("/C:/dataset/"), "C:/dataset/");
+        assert_eq!(strip_slash_before_drive("C:/dataset/"), "C:/dataset/");
+        assert_eq!(strip_slash_before_drive("/tmp/dataset/"), "/tmp/dataset/");
+        assert_eq!(strip_slash_before_drive("/"), "/");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_location_supports_file_urls_with_drive() {
+        assert_eq!(
+            resolve_location("file:///C:/dataset/").unwrap(),
+            "file:///C:/dataset/"
         );
     }
 
