@@ -434,6 +434,31 @@ async fn an_object_searched_for_gets_its_share_of_the_predicates_rows() {
     }
 }
 
+#[tokio::test]
+async fn a_repeated_variable_gets_its_share_of_the_rows() {
+    // 100 subjects with 100 objects each: one of these is the subject itself.
+    let nquads: String = (0..10_000)
+        .map(|i| {
+            let (subject, object) = (i / 100, i % 100);
+            format!("<http://ex/n{subject}> <http://ex/p> <http://ex/n{object}> .\n")
+        })
+        .collect();
+    for kind in FIXTURE_STORES {
+        let store = Fixture::from_nquads(&nquads, kind, vec![]).await;
+        let loops = store
+            .scan(&default_graph("?x", "<http://ex/p>", "?x"), None)
+            .await;
+        assert_eq!(num_rows(&loops), Precision::Inexact(100), "{kind:?}");
+        assert_eq!(
+            distinct_counts(&loops),
+            [Precision::Inexact(100)],
+            "{kind:?}"
+        );
+        let line = displayable(loops.as_ref()).one_line().to_string();
+        assert!(line.contains("rows=100 (estimated)"), "{kind:?}: {line}");
+    }
+}
+
 /// The distinct counts the scan `plan` reports, one per output column.
 fn distinct_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<Precision<usize>> {
     StatisticsContext::new()

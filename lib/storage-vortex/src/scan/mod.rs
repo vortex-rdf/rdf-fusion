@@ -262,9 +262,9 @@ impl DisplayAs for VortexQuadScanExec {
                 let bound = self.view_statistics.rows;
                 let rows = planned_rows(&self.view_statistics, &self.resolved);
                 let kind = match bound.exact {
-                    Some(_) => "exact",
-                    None if rows < bound.upper_bound => "estimated",
-                    None => "bound",
+                    Some(exact) if rows == exact => "exact",
+                    None if rows == bound.upper_bound => "bound",
+                    _ => "estimated",
                 };
                 write!(f, ", rows={rows} ({kind})")?;
                 write!(f, ", partitions={}", self.partitions)?;
