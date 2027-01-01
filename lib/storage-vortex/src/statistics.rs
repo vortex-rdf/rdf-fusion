@@ -49,6 +49,23 @@ pub(crate) fn partition_share(
 /// The rows that the scan of a view with `stats`, the match of `pattern`, is planned with: the
 /// view's count, or an estimate.
 ///
+/// A repeated variable, as in `?x ex:knows ?x`, only keeps the rows whose columns hold the same
+/// term, which the scan checks on the rows it reads. Of the column with more distinct values, one
+/// value is taken to be that term.
+pub(crate) fn planned_rows(stats: &ViewStatistics, pattern: &ResolvedPattern) -> usize {
+    let values = |column: QuadColumn| {
+        stats.distinct_counts[column as usize].map_or(1, |values| values.upper_bound)
+    };
+    pattern
+        .equalities
+        .iter()
+        .fold(matched_rows(stats, pattern), |rows, (left, right)| {
+            rows.div_ceil(values(*left).max(values(*right)).max(1))
+        })
+}
+
+/// The rows of a view with `stats`, the match of `pattern`: the view's count, or an estimate.
+///
 /// A match of a predicate and an object that no index answers is only bounded by all of the
 /// predicate's rows. With that bound, joins would start with the rarest predicate instead of the
 /// rarest object. So every distinct object of the predicate is taken to have the same share of its
@@ -56,7 +73,7 @@ pub(crate) fn partition_share(
 ///
 /// The other bounds are used as they are: an index has found the object's rows, or they are in the
 /// subject's run of the store, which is sorted by subject.
-pub(crate) fn planned_rows(stats: &ViewStatistics, pattern: &ResolvedPattern) -> usize {
+fn matched_rows(stats: &ViewStatistics, pattern: &ResolvedPattern) -> usize {
     if let Some(exact) = stats.rows.exact {
         return exact;
     }
@@ -281,6 +298,36 @@ mod tests {
         // There is no object to find, or nothing is known of the objects.
         assert_eq!(rows(at_most(10), All, Some(4), &unbound), 10);
         assert_eq!(rows(at_most(10), All, None, &object), 10);
+    }
+
+    #[test]
+    fn a_repeated_variable_has_the_rows_of_one_of_its_values() {
+        use QuadColumn::{G, O, S};
+        let (_, unbound) = object_and_graph();
+        let rows = |rows, distinct_counts: [Option<usize>; 2], equalities: &[_]| {
+            let mut stats = view(rows, BOUNDS);
+            stats.distinct_counts[S as usize] =
+                distinct_counts[0].map(DistinctCountHint::at_most);
+            stats.distinct_counts[O as usize] =
+                distinct_counts[1].map(DistinctCountHint::exact);
+            let pattern = ResolvedPattern {
+                equalities: equalities.to_vec(),
+                ..unbound.clone()
+            };
+            planned_rows(&stats, &pattern)
+        };
+        let exact = RowCountHint::exact(101);
+        // `?x ex:p ?x`: a subject is one of the 10 objects, or an object one of the 10 subjects.
+        assert_eq!(rows(exact, [Some(2), Some(10)], &[(S, O)]), 11);
+        assert_eq!(rows(exact, [Some(10), Some(2)], &[(S, O)]), 11);
+        assert_eq!(rows(exact, [Some(10), None], &[(S, O)]), 11);
+        let bound = RowCountHint::at_most(101);
+        assert_eq!(rows(bound, [Some(10), Some(2)], &[(S, O)]), 11);
+        // `GRAPH ?x { ?x ex:p ?x }` checks two columns against the first.
+        assert_eq!(rows(exact, [Some(10), Some(2)], &[(G, S), (G, O)]), 6);
+        // Nothing is known of the values, or no variable is repeated.
+        assert_eq!(rows(exact, [None, None], &[(S, O)]), 101);
+        assert_eq!(rows(exact, [Some(10), Some(2)], &[]), 101);
     }
 
     /// The distinct counts of the scan's `o` and `g` columns, for a view of 5 rows (exactly) whose
