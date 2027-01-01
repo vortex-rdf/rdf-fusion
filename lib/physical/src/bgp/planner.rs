@@ -1,3 +1,4 @@
+use super::estimate::VariableValues;
 use crate::object_id::exec::{DecodeObjectIdsExec, ObjectIdDecodingExecProjection};
 use crate::quad_pattern::MaterializedQuadPatternExec;
 use async_trait::async_trait;
@@ -126,8 +127,12 @@ impl ExtensionPlanner for BgpPlanner {
             planning_ctx,
         )?;
 
-        let (mut patterns, mut pending_filters) = match prepared {
-            Some(result) => result,
+        let PreparedPatterns {
+            mut patterns,
+            mut pending_filters,
+            values,
+        } = match prepared {
+            Some(prepared) => prepared,
             None => {
                 return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
                     bgp.schema.as_arrow().clone(),
@@ -142,7 +147,7 @@ impl ExtensionPlanner for BgpPlanner {
         // product would be fed into the build side of subsequent HashJoinExecs.
         let mut remaining_counts: HashMap<String, usize> = HashMap::new();
         for pattern in &patterns {
-            for field in pattern.schema().fields() {
+            for field in pattern.exec.schema().fields() {
                 *remaining_counts.entry(field.name().clone()).or_default() += 1;
             }
         }
@@ -161,17 +166,37 @@ impl ExtensionPlanner for BgpPlanner {
 
         let mut components: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
         while !patterns.is_empty() {
-            let mut exec = patterns.remove(0);
+            let Pattern { mut exec, mut rows } = patterns.remove(0);
             decrement_remaining(&exec, &mut remaining_counts);
+            // Whether a join of this component is estimated to multiply the rows.
+            let mut are_rows_multiplied = false;
 
             while let Some(next_idx) = self.find_next_join_pattern(
                 &exec,
                 &patterns,
+                &values,
                 &pending_filters,
                 &bgp.columns_to_decode,
             ) {
                 let next = patterns.remove(next_idx);
-                decrement_remaining(&next, &mut remaining_counts);
+                decrement_remaining(&next.exec, &mut remaining_counts);
+                let matches = next.matches_per_row(&exec.schema(), &values);
+                let build_on_next =
+                    are_rows_multiplied && is_much_larger(rows, next.rows);
+                are_rows_multiplied |= matches.is_some_and(|matches| matches > 1.0);
+                rows = rows
+                    .zip(matches)
+                    .map(|(rows, matches)| (rows * matches).max(1.0));
+
+                // A join keeps its left input in memory. Usually, these are the rows joined so
+                // far. In a hash join, their values then narrow the scan of the next pattern.
+                // Only once the rows have been multiplied, a pattern can take far less memory: the
+                // patterns are ordered by their size.
+                let (left, right) = if build_on_next {
+                    (next.exec, exec)
+                } else {
+                    (exec, next.exec)
+                };
 
                 let final_schema = if components.is_empty()
                     && patterns.is_empty()
@@ -184,8 +209,8 @@ impl ExtensionPlanner for BgpPlanner {
 
                 exec = self.join_execs(
                     planner,
-                    exec,
-                    next,
+                    left,
+                    right,
                     &top_level_needs,
                     &remaining_counts,
                     final_schema,
@@ -317,8 +342,30 @@ impl ExtensionPlanner for BgpPlanner {
     }
 }
 
-/// A list of prepared sort patterns, along with any remaining filters that need to be applied.
-type PreparedSortPatterns = Option<(Vec<Arc<dyn ExecutionPlan>>, Vec<Expr>)>;
+/// The patterns of a BGP, prepared for joining them.
+struct PreparedPatterns {
+    /// The patterns, ordered by their size.
+    patterns: Vec<Pattern>,
+    /// The filters that remain to be applied.
+    pending_filters: Vec<Expr>,
+    /// The estimated number of values of the variables.
+    values: VariableValues,
+}
+
+/// A pattern that is ready to be joined.
+struct Pattern {
+    exec: Arc<dyn ExecutionPlan>,
+    /// The estimated number of rows, if known.
+    rows: Option<f64>,
+}
+
+impl Pattern {
+    /// Estimates how many rows of the pattern a row with the columns of `joined` is joined with.
+    fn matches_per_row(&self, joined: &Schema, values: &VariableValues) -> Option<f64> {
+        let rows = self.rows?;
+        Some(values.matches_per_row(joined, &self.exec.schema(), rows))
+    }
+}
 
 impl BgpPlanner {
     pub fn new(decoding_udf: Option<Arc<ScalarUDF>>) -> Self {
@@ -478,12 +525,13 @@ impl BgpPlanner {
         needed_columns: &HashSet<String>,
         session: &dyn Session,
         planning_ctx: &PhysicalPlanningContext,
-    ) -> DFResult<PreparedSortPatterns> {
+    ) -> DFResult<Option<PreparedPatterns>> {
         let mut patterns = Vec::with_capacity(physical_inputs.len());
         let mut pending_filters = filters.to_vec();
+        let mut values = VariableValues::default();
 
         // Compute statistics once per input; return early if any input is guaranteed empty.
-        let mut input_bytes = Vec::with_capacity(physical_inputs.len());
+        let mut input_sizes = Vec::with_capacity(physical_inputs.len());
         let stats_ctx = StatisticsContext::new();
         let stats_args = StatisticsArgs::new();
         for exec in physical_inputs {
@@ -491,10 +539,12 @@ impl BgpPlanner {
             if let Precision::Exact(0) = stats.num_rows {
                 return Ok(None);
             }
-            input_bytes.push(self.pattern_scan_bytes(&stats)?);
+            values.add_pattern(&exec.schema(), &stats);
+            let rows = stats.num_rows.get_value().map(|rows| *rows as f64);
+            input_sizes.push((self.pattern_scan_bytes(&stats)?, rows));
         }
 
-        for (exec, bytes) in physical_inputs.iter().zip(input_bytes) {
+        for (exec, (bytes, rows)) in physical_inputs.iter().zip(input_sizes) {
             let mut current_exec = Arc::clone(exec);
 
             if !pending_filters.is_empty() {
@@ -538,8 +588,11 @@ impl BgpPlanner {
                 )?;
             }
 
-            let is_materialized = is_materialized(exec);
-            patterns.push((current_exec, is_materialized, bytes));
+            let pattern = Pattern {
+                exec: current_exec,
+                rows,
+            };
+            patterns.push((pattern, is_materialized(exec), bytes));
         }
 
         // Materialized patterns are joined first, as they require no further I/O. Furthermore,
@@ -547,10 +600,14 @@ impl BgpPlanner {
         // not been executed (usually compressed bytes in the storage). Within both groups,
         // patterns are ordered by their size.
         patterns.sort_by_key(|(_, is_materialized, bytes)| (!is_materialized, *bytes));
-        Ok(Some((
-            patterns.into_iter().map(|(exec, _, _)| exec).collect(),
+        Ok(Some(PreparedPatterns {
+            patterns: patterns
+                .into_iter()
+                .map(|(pattern, _, _)| pattern)
+                .collect(),
             pending_filters,
-        )))
+            values,
+        }))
     }
 
     fn pattern_scan_bytes(&self, stats: &Statistics) -> DFResult<usize> {
@@ -623,26 +680,43 @@ impl BgpPlanner {
     ///    the end, after all other (potentially large) patterns have been joined.
     /// 2. Otherwise, the first pattern that shares a column with `current_exec` and enables
     ///    joining such a small pattern in the next step is chosen.
-    /// 3. Otherwise, the first pattern that shares a column with `current_exec` is chosen.
+    /// 3. Otherwise, the first pattern that shares a column with `current_exec` and is not
+    ///    estimated to multiply the rows is chosen, or the pattern that multiplies them the least.
+    ///    The rows of every later join depend on this, and a pattern that repeats the values that
+    ///    it is joined on can be the smallest one left.
     /// 4. Otherwise, `None` is returned so the caller can finish the current connected component.
     fn find_next_join_pattern(
         &self,
         current_exec: &Arc<dyn ExecutionPlan>,
-        patterns: &[Arc<dyn ExecutionPlan>],
+        patterns: &[Pattern],
+        values: &VariableValues,
         pending_filters: &[Expr],
         columns_to_decode: &[Column],
     ) -> Option<usize> {
         let current_schema = current_exec.schema();
-        let shares_column = |pattern: &Arc<dyn ExecutionPlan>| {
+        let shares_column = |pattern: &Pattern| {
             pattern
+                .exec
                 .schema()
                 .fields()
                 .iter()
                 .any(|f| current_schema.index_of(f.name()).is_ok())
         };
+        // The factor by which joining a pattern multiplies the rows, at least one.
+        let growth = |pattern: &Pattern| {
+            pattern
+                .matches_per_row(&current_schema, values)
+                .map_or(1.0, |matches| matches.max(1.0))
+        };
+        // Of several patterns with the same growth, `min_by` returns the first.
+        let connected_pattern = || {
+            (0..patterns.len())
+                .filter(|idx| shares_column(&patterns[*idx]))
+                .min_by(|a, b| growth(&patterns[*a]).total_cmp(&growth(&patterns[*b])))
+        };
 
         if pending_filters.is_empty() {
-            return patterns.iter().position(shares_column);
+            return connected_pattern();
         }
 
         // Evaluating a filter on columns that must be decoded (object ids) decodes the columns in
@@ -655,17 +729,19 @@ impl BgpPlanner {
             .collect::<Vec<_>>();
         let pending_filters = pending_filters.as_slice();
         if pending_filters.is_empty() {
-            return patterns.iter().position(shares_column);
+            return connected_pattern();
         }
 
         let small_patterns = patterns
             .iter()
             .enumerate()
-            .filter(|(_, pattern)| !shares_column(pattern) && is_small_pattern(pattern))
+            .filter(|(_, pattern)| {
+                !shares_column(pattern) && is_small_pattern(&pattern.exec)
+            })
             .collect::<Vec<_>>();
 
         if let Some((idx, _)) = small_patterns.iter().find(|(_, pattern)| {
-            enables_filter(&current_schema, &pattern.schema(), pending_filters)
+            enables_filter(&current_schema, &pattern.exec.schema(), pending_filters)
         }) {
             return Some(*idx);
         }
@@ -680,19 +756,19 @@ impl BgpPlanner {
                     current_schema
                         .fields()
                         .iter()
-                        .chain(pattern.schema().fields().iter())
+                        .chain(pattern.exec.schema().fields().iter())
                         .cloned()
                         .collect::<Vec<_>>(),
                 );
                 small_patterns.iter().any(|(_, small)| {
-                    enables_filter(&joined, &small.schema(), pending_filters)
+                    enables_filter(&joined, &small.exec.schema(), pending_filters)
                 })
             })
         {
             return Some(idx);
         }
 
-        patterns.iter().position(shares_column)
+        connected_pattern()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1163,6 +1239,16 @@ fn project(
     }
 }
 
+/// Returns whether the rows `joined` so far are estimated to be more than twice as many as the rows
+/// of the next `pattern`, such that a join should keep the pattern in memory instead. The values of
+/// the joined rows then no longer narrow the scan of the pattern. Hence, a small difference is not
+/// enough.
+fn is_much_larger(joined: Option<f64>, pattern: Option<f64>) -> bool {
+    joined
+        .zip(pattern)
+        .is_some_and(|(joined, pattern)| joined > 2.0 * pattern)
+}
+
 /// The maximum number of (estimated) rows of a pattern that is joined early via a filter (see
 /// [`BgpPlanner::find_next_join_pattern`]).
 const SMALL_PATTERN_MAX_ROWS: usize = 16;
@@ -1343,6 +1429,42 @@ mod tests {
 
         assert!(plan.is::<EmptyExec>());
 
+        Ok(())
+    }
+
+    /// Storages without distinct counts do not know whether a join multiplies the rows. A pattern
+    /// may then have fewer rows than the smaller patterns (in bytes) that have been joined before.
+    #[tokio::test]
+    async fn test_joined_rows_stay_in_memory_without_distinct_counts() -> DFResult<()> {
+        let short = pattern("?s", "http://ex/p1", "http://ex/o");
+        let long = pattern("?s", "http://ex/p2", "?o");
+        let iris = ["http://ex/1", "http://ex/2", "http://ex/3"];
+        let long_iri = format!("http://ex/{}", "long".repeat(1_000));
+        let inputs = [
+            materialized(&short, &iris).await?,
+            materialized(&long, &[&long_iri]).await?,
+        ];
+        let patterns = vec![short.clone(), long.clone()];
+        let bgp = BgpNode::try_new(patterns, vec![], None, vec![])?;
+
+        let plan = BgpPlanner::new(None)
+            .plan_extension(
+                &MockPlanner {
+                    plans: HashMap::new(),
+                },
+                &bgp,
+                &[&short, &long],
+                &inputs,
+                &SessionContext::new().state(),
+                &PhysicalPlanningContext::default(),
+            )
+            .await?
+            .unwrap();
+
+        let join = plan.downcast_ref::<HashJoinExec>().expect("a hash join");
+        let statistics = StatisticsContext::new()
+            .compute(join.left().as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(statistics.num_rows.get_value(), Some(&3));
         Ok(())
     }
 

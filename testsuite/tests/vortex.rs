@@ -221,6 +221,144 @@ async fn joins_start_with_the_rarest_object_with_and_without_indexes() {
     }
 }
 
+/// The physical plan of `query`.
+async fn physical_plan(store: &Store, query: &str) -> String {
+    let (_, explanation) = store
+        .explain_query_opt(query, QueryOptions::default())
+        .await
+        .unwrap();
+    displayable(explanation.execution_plan.as_ref())
+        .indent(true)
+        .to_string()
+}
+
+/// `subjects` subjects, each with `objects` objects of the predicate `p`: `s{i} p o{i * objects}`
+/// and the following ones, starting over after `of` objects.
+fn links(
+    p: &str,
+    s: &str,
+    subjects: usize,
+    o: &str,
+    objects: usize,
+    of: usize,
+) -> Vec<Quad> {
+    let node = |name: String| NamedNode::new_unchecked(format!("http://ex/{name}"));
+    (0..subjects * objects)
+        .map(|i| {
+            Quad::new(
+                node(format!("{s}{}", i / objects)),
+                node(p.to_owned()),
+                node(format!("{o}{}", i % of)),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patterns_that_multiply_the_rows_are_joined_last() {
+    // Every offer has one product and one region, but every product has 6 purchases. There are
+    // fewer purchases (1,500) than regions (2,000), so by size they came first.
+    let quads = [
+        links("vendor", "offer", 2_000, "vendor", 1, 100),
+        links("product", "offer", 2_000, "product", 1, 250),
+        links("region", "offer", 2_000, "region", 1, 2_000),
+        links("for", "purchase", 1_500, "product", 1, 250),
+    ]
+    .concat();
+    let query = "SELECT * WHERE {
+        ?purchase <http://ex/for> ?product .
+        ?offer <http://ex/product> ?product ; <http://ex/region> ?region ;
+               <http://ex/vendor> <http://ex/vendor1> }";
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let store = vortex_store_from_quads(
+            quads.clone(),
+            vec![IndexType::SecondaryByCopy],
+            mode,
+            1,
+            RdfFusionContextBuilder::new(),
+        )
+        .await
+        .unwrap();
+        let plan = physical_plan(&store, query).await;
+        let scans = ["vendor", "product", "region", "for"]
+            .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
+        assert!(scans.is_sorted(), "{mode:?}:\n{plan}");
+        // 20 offers of the vendor, each with the 6 purchases of its product.
+        assert_eq!(answers(&store, query).await.len(), 20 * 6, "{mode:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_keeps_its_smaller_input_in_memory() {
+    // 100 users, each with 10 friends, 11 likes and 12 purchases.
+    let quads = [
+        links("friend", "user", 100, "user", 10, 100),
+        links("likes", "user", 100, "product", 11, 500),
+        links("bought", "user", 100, "product", 12, 500),
+    ]
+    .concat();
+    let query = "SELECT * WHERE {
+        ?user <http://ex/friend> ?friend ; <http://ex/likes> ?liked ;
+              <http://ex/bought> ?bought }";
+    for (mode, partitions) in [
+        (VortexOpenMode::FileBacked, 1),
+        (VortexOpenMode::InMemory, 1),
+        (VortexOpenMode::InMemory, 4),
+    ] {
+        let case = format!("{mode:?}, {partitions} partitions");
+        let store = vortex_store_from_quads(
+            quads.clone(),
+            vec![IndexType::SecondaryByCopy],
+            mode,
+            partitions,
+            RdfFusionContextBuilder::new(),
+        )
+        .await
+        .unwrap();
+        let plan = physical_plan(&store, query).await;
+        // A hash join keeps its first input in memory: of the second join that is the 1,200
+        // purchases, as the first one puts out 11,000 rows.
+        let scans = ["bought", "friend", "likes"]
+            .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
+        assert!(scans.is_sorted(), "{case}:\n{plan}");
+        let count = format!("SELECT (COUNT(*) AS ?c) {}", &query["SELECT * ".len()..]);
+        assert_eq!(
+            answers(&store, &count).await,
+            ["?c=\"132000\"^^<http://www.w3.org/2001/XMLSchema#integer>"],
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pattern_with_a_repeated_variable_is_joined_first() {
+    // 100 users with 20 friends each: every fifth user is a friend of their own.
+    let quads = [
+        links("friend", "user", 100, "user", 20, 100),
+        links("city", "user", 100, "city", 1, 5),
+    ]
+    .concat();
+    let query = "SELECT * WHERE {
+        ?user <http://ex/city> ?city ; <http://ex/friend> ?user }";
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let store = vortex_store_from_quads(
+            quads.clone(),
+            vec![IndexType::SecondaryByCopy],
+            mode,
+            1,
+            RdfFusionContextBuilder::new(),
+        )
+        .await
+        .unwrap();
+        let plan = physical_plan(&store, query).await;
+        let scans = ["friend", "city"]
+            .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
+        assert!(scans.is_sorted(), "{mode:?}:\n{plan}");
+        assert_eq!(answers(&store, query).await.len(), 20, "{mode:?}");
+    }
+}
+
 /// Counts of one pattern over `DEFAULT_ONLY_TRIG`, and whether the scan's statistics answer
 /// them without running it.
 const DEFAULT_ONLY_COUNTS: [(&str, bool); 7] = [
