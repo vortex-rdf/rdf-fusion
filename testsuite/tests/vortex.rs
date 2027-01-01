@@ -2,7 +2,7 @@
 
 use datafusion::physical_plan::displayable;
 use futures::StreamExt;
-use rdf_fusion::common::RdfFormat;
+use rdf_fusion::common::{GraphName, NamedNode, Quad, RdfFormat};
 use rdf_fusion::execution::RdfFusionContextBuilder;
 use rdf_fusion::execution::results::QueryResults;
 use rdf_fusion::execution::sparql::QueryOptions;
@@ -177,6 +177,48 @@ async fn graphs_without_a_default_graph() {
     let expected = answers(&memory, q).await;
     assert!(!expected.is_empty());
     assert_eq!(answers(&vortex, q).await, expected);
+}
+
+/// 2,000 offers of 500 products by 100 vendors from 5 countries.
+fn offers() -> Vec<Quad> {
+    let quad = |s: String, p: &str, o: String| {
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://ex/{name}"));
+        Quad::new(node(&s), node(p), node(&o), GraphName::DefaultGraph)
+    };
+    let offers = (0..2_000).flat_map(|i| {
+        [("product", i % 500), ("vendor", i % 100)]
+            .map(|(p, o)| quad(format!("offer{i}"), p, format!("{p}{o}")))
+    });
+    let vendors = (0..100)
+        .map(|i| quad(format!("vendor{i}"), "country", format!("country{}", i % 5)));
+    offers.chain(vendors).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joins_start_with_the_rarest_object_with_and_without_indexes() {
+    // product7 has 4 offers, country1 has 20 vendors, but there are more offers than vendors.
+    let query = "SELECT ?offer WHERE {
+        ?vendor <http://ex/country> <http://ex/country1> .
+        ?offer <http://ex/vendor> ?vendor ; <http://ex/product> <http://ex/product7> }";
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        for indexes in [vec![], vec![IndexType::SecondaryByCopy]] {
+            let case = format!("{mode:?}, {indexes:?}");
+            let builder = RdfFusionContextBuilder::new();
+            let store = vortex_store_from_quads(offers(), indexes, mode, 1, builder)
+                .await
+                .unwrap();
+            let (_, explanation) = store
+                .explain_query_opt(query, QueryOptions::default())
+                .await
+                .unwrap();
+            let plan = displayable(explanation.execution_plan.as_ref())
+                .indent(true)
+                .to_string();
+            let scans = ["product", "vendor", "country"]
+                .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
+            assert!(scans.is_sorted(), "{case}:\n{plan}");
+        }
+    }
 }
 
 /// Counts of one pattern over `DEFAULT_ONLY_TRIG`, and whether the scan's statistics answer

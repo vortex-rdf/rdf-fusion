@@ -8,7 +8,9 @@ mod tests;
 use crate::VortexStorageError;
 use crate::dynamic_filters::contains_dynamic_filter;
 use crate::pattern::ResolvedPattern;
-use crate::statistics::{partition_count, partition_share, scan_statistics};
+use crate::statistics::{
+    partition_count, partition_share, planned_rows, scan_statistics,
+};
 use batches::{ChunkBatches, timed};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -129,6 +131,7 @@ impl VortexQuadScanExec {
             "the schema has one field per output column, named after its variable"
         );
         let view_statistics = view.view_statistics();
+        // By the bound, not by `planned_rows`: the partitions share the rows still to be checked.
         let partitions = partition_count(
             options.target_partitions,
             view_statistics.rows.upper_bound,
@@ -180,7 +183,7 @@ impl VortexQuadScanExec {
         let statistics = scan_statistics(
             &self.view_statistics,
             &self.schema,
-            &self.resolved.outputs,
+            &self.resolved,
             self.emits_whole_view(),
         )
         .with_fetch(self.fetch, 0, 1)?;
@@ -256,11 +259,14 @@ impl DisplayAs for VortexQuadScanExec {
                 write!(f, ", triple_pattern=[{}]", self.pattern.triple_pattern)?;
                 write!(f, ", blank_node_mode={}", self.pattern.blank_node_mode)?;
                 write!(f, ", served={served}")?;
-                let rows = self.view_statistics.rows;
-                match rows.exact {
-                    Some(exact) => write!(f, ", rows={exact} (exact)")?,
-                    None => write!(f, ", rows={} (bound)", rows.upper_bound)?,
-                }
+                let bound = self.view_statistics.rows;
+                let rows = planned_rows(&self.view_statistics, &self.resolved);
+                let kind = match bound.exact {
+                    Some(_) => "exact",
+                    None if rows < bound.upper_bound => "estimated",
+                    None => "bound",
+                };
+                write!(f, ", rows={rows} ({kind})")?;
                 write!(f, ", partitions={}", self.partitions)?;
                 if let Some(fetch) = self.fetch {
                     write!(f, ", fetch={fetch}")?;
