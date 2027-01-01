@@ -1,11 +1,11 @@
 //! The statistics of a scan, from the statistics of its matched view.
 
-use crate::pattern::OutputColumn;
+use crate::pattern::ResolvedPattern;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::{ScalarValue, Statistics};
 use std::num::NonZeroUsize;
-use vortex_rdf_core::{QuadColumn, TermCode, ViewStatistics};
+use vortex_rdf_core::{QuadColumn, SelectionKind, TermCode, ViewStatistics};
 
 /// The fewest rows worth a partition of their own.
 pub(crate) const MIN_ROWS_PER_PARTITION: NonZeroUsize =
@@ -46,21 +46,46 @@ pub(crate) fn partition_share(
     statistics
 }
 
-/// The statistics of a scan that emits `outputs` (the fields of `schema`) from a view with
-/// `stats`, and every row of that view when `whole_view`.
+/// The rows that the scan of a view with `stats`, the match of `pattern`, is planned with: the
+/// view's count, or an estimate.
 ///
-/// The row count is exact when vortex-rdf knows the view's count exactly and the scan emits the
-/// whole view. DataFusion then answers a `COUNT` over the scan from the statistics, without
-/// running it, and rdf-fusion's `COUNT` turns that number into an RDF integer. A provably empty
-/// view (at most 0 rows) reports `Exact(0)` in any case.
+/// A match of a predicate and an object that no index answers is only bounded by all of the
+/// predicate's rows. With that bound, joins would start with the rarest predicate instead of the
+/// rarest object. So every distinct object of the predicate is taken to have the same share of its
+/// rows, which is too low for an object that is more common than the others.
+///
+/// The other bounds are used as they are: an index has found the object's rows, or they are in the
+/// subject's run of the store, which is sorted by subject.
+pub(crate) fn planned_rows(stats: &ViewStatistics, pattern: &ResolvedPattern) -> usize {
+    if let Some(exact) = stats.rows.exact {
+        return exact;
+    }
+    let bound = stats.rows.upper_bound;
+    let object_found = pattern.subject.is_some()
+        || !matches!(stats.selection, SelectionKind::All | SelectionKind::Range);
+    match stats.distinct_counts[QuadColumn::O as usize] {
+        Some(objects) if pattern.object.is_some() && !object_found => {
+            bound.div_ceil(objects.upper_bound.max(1))
+        }
+        _ => bound,
+    }
+}
+
+/// The statistics of a scan that emits the outputs of `pattern` (the fields of `schema`) from its
+/// view with `stats`, and every row of that view when `whole_view`.
+///
+/// The row count is that of [`planned_rows`], and exact when vortex-rdf knows the view's count
+/// exactly and the scan emits the whole view. DataFusion then answers a `COUNT` over the scan from
+/// the statistics, without running it, and rdf-fusion's `COUNT` turns that number into an RDF
+/// integer. A provably empty view (at most 0 rows) reports `Exact(0)` in any case.
 ///
 /// Only the graph ids are ever NULL (in the default graph), so the other columns report an exact
 /// null count of 0, which lets `COUNT(?x)` be answered from the statistics too.
 ///
 /// Each `Int64` id takes 8 bytes. A column's min and max ids are the view's code bounds for the
 /// column, when known, and its distinct count is the view's (a view whose match bound a predicate
-/// knows its subjects' and objects'). DataFusion estimates joins with it, so a non-unique join
-/// key, such as an `rdf:type` object, no longer counts as unique.
+/// knows its subjects' and objects'), at most the rows. DataFusion estimates joins with it, so a
+/// non-unique join key, such as an `rdf:type` object, no longer counts as unique.
 ///
 /// The distinct count is never exact, even when vortex-rdf knows it exactly: DataFusion's joins
 /// pass an exact one on although they drop rows, and a `COUNT(DISTINCT ?x)` over the join would
@@ -68,7 +93,7 @@ pub(crate) fn partition_share(
 pub(crate) fn scan_statistics(
     stats: &ViewStatistics,
     schema: &SchemaRef,
-    outputs: &[OutputColumn],
+    pattern: &ResolvedPattern,
     whole_view: bool,
 ) -> Statistics {
     let statistics = Statistics::new_unknown(schema);
@@ -78,7 +103,7 @@ pub(crate) fn scan_statistics(
             .with_total_byte_size(Precision::Exact(0));
     }
 
-    let rows = stats.rows.exact.unwrap_or(stats.rows.upper_bound);
+    let rows = planned_rows(stats, pattern);
     let num_rows = match stats.rows.exact {
         Some(_) if whole_view => Precision::Exact(rows),
         _ => Precision::Inexact(rows),
@@ -89,7 +114,11 @@ pub(crate) fn scan_statistics(
     let mut statistics = statistics
         .with_num_rows(num_rows)
         .with_total_byte_size(Precision::Inexact(bytes));
-    for (column, output) in statistics.column_statistics.iter_mut().zip(outputs) {
+    for (column, output) in statistics
+        .column_statistics
+        .iter_mut()
+        .zip(&pattern.outputs)
+    {
         if output.column != QuadColumn::G {
             column.null_count = Precision::Exact(0);
         }
@@ -98,7 +127,7 @@ pub(crate) fn scan_statistics(
             column.max_value = Precision::Inexact(id(max));
         }
         if let Some(distinct) = stats.distinct_counts[output.column as usize] {
-            column.distinct_count = Precision::Inexact(distinct.upper_bound);
+            column.distinct_count = Precision::Inexact(distinct.upper_bound.min(rows));
         }
     }
     statistics
@@ -112,11 +141,13 @@ fn id(code: TermCode) -> ScalarValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pattern::OutputColumn;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use futures::stream;
+    use rdf_fusion_common::NamedNode;
     use std::sync::Arc;
     use vortex_rdf_core::{
-        DistinctCountHint, LayoutStrategy, RowCountHint, VortexRdfStore,
+        DistinctCountHint, LayoutStrategy, RowCountHint, SelectionKind, VortexRdfStore,
     };
 
     /// Statistics with `rows` and `code_bounds`. The others are an empty store's, which has no
@@ -143,13 +174,13 @@ mod tests {
         Precision::Inexact(ScalarValue::Int64(Some(code)))
     }
 
-    /// The output columns `o` and `g`.
-    fn object_and_graph() -> (SchemaRef, [OutputColumn; 2]) {
+    /// A pattern without constants that emits the columns `o` and `g`.
+    fn object_and_graph() -> (SchemaRef, ResolvedPattern) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("o", DataType::Int64, false),
             Field::new("g", DataType::Int64, true),
         ]));
-        let outputs = [
+        let outputs = vec![
             OutputColumn {
                 column: QuadColumn::O,
                 name: "o".to_owned(),
@@ -159,7 +190,17 @@ mod tests {
                 name: "g".to_owned(),
             },
         ];
-        (schema, outputs)
+        let pattern = ResolvedPattern {
+            subject: None,
+            predicate: None,
+            object: None,
+            graph: None,
+            graph_keep: None,
+            default_graph: None,
+            outputs,
+            equalities: vec![],
+        };
+        (schema, pattern)
     }
 
     /// The code bounds, indexed s, p, o, g; the graph's are unknown.
@@ -168,11 +209,11 @@ mod tests {
 
     #[test]
     fn ids_take_eight_bytes_within_the_code_bounds() {
-        let (schema, outputs) = object_and_graph();
+        let (schema, pattern) = object_and_graph();
         let statistics = scan_statistics(
             &view(RowCountHint::exact(5), BOUNDS),
             &schema,
-            &outputs,
+            &pattern,
             true,
         );
         assert_eq!(statistics.total_byte_size, Precision::Inexact(5 * 2 * 8));
@@ -184,7 +225,7 @@ mod tests {
         let empty = scan_statistics(
             &view(RowCountHint::at_most(0), BOUNDS),
             &schema,
-            &outputs,
+            &pattern,
             true,
         );
         assert_eq!(empty.total_byte_size, Precision::Exact(0));
@@ -192,9 +233,9 @@ mod tests {
 
     #[test]
     fn only_a_whole_view_with_a_known_count_counts_exactly() {
-        let (schema, outputs) = object_and_graph();
+        let (schema, pattern) = object_and_graph();
         let rows = |hint, whole_view| {
-            scan_statistics(&view(hint, BOUNDS), &schema, &outputs, whole_view).num_rows
+            scan_statistics(&view(hint, BOUNDS), &schema, &pattern, whole_view).num_rows
         };
         assert_eq!(rows(RowCountHint::exact(5), true), Precision::Exact(5));
         // The scan drops rows from its view (by a residual check or a keep).
@@ -205,16 +246,53 @@ mod tests {
         assert_eq!(rows(RowCountHint::at_most(0), false), Precision::Exact(0));
     }
 
+    #[test]
+    fn only_an_object_still_to_be_found_shares_out_the_predicates_rows() {
+        use SelectionKind::{All, Ids, PendingIndexRun, Range};
+        let (_, unbound) = object_and_graph();
+        let node = NamedNode::new_unchecked("http://ex/a");
+        let object = ResolvedPattern {
+            object: Some(node.clone().into()),
+            ..unbound.clone()
+        };
+        let both = ResolvedPattern {
+            subject: Some(node.into()),
+            ..object.clone()
+        };
+        let rows = |rows, selection, objects: Option<usize>, pattern| {
+            let mut stats = view(rows, BOUNDS);
+            stats.selection = selection;
+            stats.distinct_counts[QuadColumn::O as usize] =
+                objects.map(DistinctCountHint::at_most);
+            planned_rows(&stats, pattern)
+        };
+        let at_most = RowCountHint::at_most;
+        // 10 rows with 4 objects: 2.5 each. The range is what a file's zone maps leave of the
+        // store, and still holds other objects.
+        assert_eq!(rows(at_most(10), All, Some(4), &object), 3);
+        assert_eq!(rows(at_most(10), Range, Some(4), &object), 3);
+        assert_eq!(rows(at_most(0), All, Some(0), &object), 0);
+        // A count is no estimate.
+        assert_eq!(rows(RowCountHint::exact(10), All, Some(4), &object), 10);
+        // An index has found the object's rows, or they are in the subject's run.
+        assert_eq!(rows(at_most(10), Ids, Some(4), &object), 10);
+        assert_eq!(rows(at_most(10), PendingIndexRun, Some(4), &object), 10);
+        assert_eq!(rows(at_most(10), Range, Some(4), &both), 10);
+        // There is no object to find, or nothing is known of the objects.
+        assert_eq!(rows(at_most(10), All, Some(4), &unbound), 10);
+        assert_eq!(rows(at_most(10), All, None, &object), 10);
+    }
+
     /// The distinct counts of the scan's `o` and `g` columns, for a view of 5 rows (exactly) whose
     /// objects take `objects` values.
     fn distinct_counts(
         objects: DistinctCountHint,
         whole_view: bool,
     ) -> [Precision<usize>; 2] {
-        let (schema, outputs) = object_and_graph();
+        let (schema, pattern) = object_and_graph();
         let mut stats = view(RowCountHint::exact(5), BOUNDS);
         stats.distinct_counts[QuadColumn::O as usize] = Some(objects);
-        let statistics = scan_statistics(&stats, &schema, &outputs, whole_view);
+        let statistics = scan_statistics(&stats, &schema, &pattern, whole_view);
         [0, 1].map(|column| statistics.column_statistics[column].distinct_count)
     }
 
@@ -234,10 +312,10 @@ mod tests {
 
     #[test]
     fn a_partition_holds_at_most_its_rows_in_distinct_values() {
-        let (schema, outputs) = object_and_graph();
+        let (schema, pattern) = object_and_graph();
         let mut stats = view(RowCountHint::exact(5), BOUNDS);
         stats.distinct_counts[QuadColumn::O as usize] = Some(DistinctCountHint::exact(4));
-        let whole = scan_statistics(&stats, &schema, &outputs, true);
+        let whole = scan_statistics(&stats, &schema, &pattern, true);
         let distinct = |partitions| {
             partition_share(&whole, NonZeroUsize::new(partitions).expect("partitions"))
                 .column_statistics[0]
@@ -249,11 +327,11 @@ mod tests {
 
     #[test]
     fn only_graph_ids_can_be_null() {
-        let (schema, outputs) = object_and_graph();
+        let (schema, pattern) = object_and_graph();
         let statistics = scan_statistics(
             &view(RowCountHint::at_most(7), BOUNDS),
             &schema,
-            &outputs,
+            &pattern,
             false,
         );
         assert_eq!(

@@ -393,6 +393,47 @@ async fn rows_dropped_from_the_view_make_the_count_a_bound() {
     }
 }
 
+#[tokio::test]
+async fn an_object_searched_for_gets_its_share_of_the_predicates_rows() {
+    // 10,000 quads for each of 2 predicates and 3 objects.
+    let nquads: String = (0..60_000)
+        .map(|i| {
+            format!(
+                "<http://ex/s{i}> <http://ex/p{}> <http://ex/o{}> .\n",
+                i % 2,
+                i % 3
+            )
+        })
+        .collect();
+    let pattern = default_graph("?s", "<http://ex/p0>", "<http://ex/o0>");
+    for kind in FIXTURE_STORES {
+        for (indexes, rows, shown) in [
+            // Nothing tells which of p0's 30,000 quads have o0, one of its 3 objects.
+            (vec![], Precision::Inexact(10_000), "rows=10000 (estimated)"),
+            // The index finds o0's 20,000 quads, and their predicates are still to be checked.
+            (
+                vec![IndexType::SecondaryByReference],
+                Precision::Inexact(20_000),
+                "rows=20000 (bound)",
+            ),
+            (
+                vec![IndexType::SecondaryByCopy],
+                Precision::Exact(10_000),
+                "rows=10000 (exact)",
+            ),
+        ] {
+            let case = format!("{kind:?}, {indexes:?}");
+            let store = Fixture::from_nquads(&nquads, kind, indexes).await;
+            let plan = store.scan(&pattern, None).await;
+            assert_eq!(num_rows(&plan), rows, "{case}");
+            // p0 has 30,000 subjects, but a scan has no more of them than rows.
+            assert_eq!(distinct_counts(&plan), [rows.to_inexact()], "{case}");
+            let line = displayable(plan.as_ref()).one_line().to_string();
+            assert!(line.contains(shown), "{case}: {line}");
+        }
+    }
+}
+
 /// The distinct counts the scan `plan` reports, one per output column.
 fn distinct_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<Precision<usize>> {
     StatisticsContext::new()
