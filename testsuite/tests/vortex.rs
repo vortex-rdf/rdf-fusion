@@ -419,6 +419,99 @@ async fn a_filter_on_an_object_narrows_its_scan() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_that_equates_two_variables_joins_them_by_their_ids() {
+    // Queries, and whether the variables are equal only if they are the same term.
+    let queries = [
+        // The objects of `ex:feature` are IRIs.
+        (
+            "SELECT ?other (COUNT(?b) AS ?c) {
+                ex:p1 ex:feature ?a . ?other ex:feature ?b FILTER(?a = ?b) } GROUP BY ?other",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:feature ?a . ?y ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        // Only one of the variables is never a literal: the subject, the graph, or the feature.
+        (
+            "SELECT ?x ?b ?n { ?x ex:like ?a . ?b ex:number ?n FILTER(?a = ?b) }",
+            true,
+        ),
+        (
+            "SELECT ?g ?x { GRAPH ?g { ?x ex:number 1 . ?y ex:like ?b FILTER(?b = ?g) } }",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:like ?a . ?y ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        // In one pattern, in connected patterns, and for more than two variables.
+        (
+            "SELECT * { ?x ex:like ?y ; ex:number 1 FILTER(?x = ?y) }",
+            true,
+        ),
+        (
+            "SELECT ?b { ?x ex:like ?a ; ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:feature ?a . ?y ex:feature ?b . ?z ex:like ?c
+                FILTER(?a = ?b && ?c = ?b) }",
+            true,
+        ),
+        // The other filters still hold.
+        (
+            "SELECT ?x ?y { ?x ex:feature ?a . ?y ex:feature ?b
+                FILTER(?a = ?b && STR(?x) < STR(?y) && STRENDS(STR(?b), '3')) }",
+            true,
+        ),
+        // Of `1` and `01`, which are equal, each is joined with both.
+        (
+            "SELECT * { ?x ex:number ?a . ?y ex:number ?b FILTER(?a = ?b) }",
+            false,
+        ),
+        (
+            "SELECT * { ?x ex:like ?a . ?y ex:number ?b FILTER(?a = ?b) }",
+            false,
+        ),
+    ];
+    let products = (0..40).fold(
+        "@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> ."
+            .to_owned(),
+        |trig, i| {
+            let (feature, liked) = (i % 7, i % 5);
+            format!(
+                "{trig}
+                ex:p{i} ex:feature ex:f{feature}, ex:f{} ; ex:number {liked}, 0{feature} ;
+                    ex:like ex:p{i}, ex:p{liked}, ex:f{liked}, ex:g1, {liked}, _:b{liked} .
+                GRAPH ex:g{liked} {{
+                    ex:p{i} ex:number {feature} ; ex:like ex:g{liked}, ex:g1, {liked} }}",
+                feature + 1,
+            )
+        },
+    );
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let (vortex, memory) = stores(&products, 1, mode).await;
+        for (query, by_id) in queries {
+            let query = format!("PREFIX ex: <http://ex/> {query}");
+            let expected = answers(&memory, &query).await;
+            assert!(!expected.is_empty(), "{query}");
+            assert_eq!(
+                answers(&vortex, &query).await,
+                expected,
+                "{mode:?}, {query}"
+            );
+
+            let plan = physical_plan(&vortex, &query).await;
+            assert_eq!(!plan.contains("EQ("), by_id, "{mode:?}, {query}:\n{plan}");
+            if by_id {
+                assert!(!plan.contains("NestedLoop"), "{mode:?}, {query}:\n{plan}");
+            }
+        }
+    }
+}
+
 /// Objects of `ex:value` whose comparisons differ between datatypes, lexical forms and kinds.
 const ODD_VALUES: [&str; 62] = [
     "5",

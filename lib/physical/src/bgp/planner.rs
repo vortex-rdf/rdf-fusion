@@ -66,6 +66,19 @@ impl ExtensionPlanner for BgpPlanner {
             return Ok(None);
         };
 
+        let merged = self
+            .plan_with_merged_variables(
+                planner,
+                bgp,
+                physical_inputs,
+                session,
+                planning_ctx,
+            )
+            .await?;
+        if merged.is_some() {
+            return Ok(merged);
+        }
+
         let physical_inputs = self
             .bind_single_row_values(
                 planner,
@@ -518,7 +531,7 @@ impl BgpPlanner {
     }
 
     /// Plans `node` with the first of the [`Self::quad_pattern_planners`] that supports it.
-    async fn plan_quad_pattern(
+    pub(super) async fn plan_quad_pattern(
         &self,
         planner: &dyn PhysicalPlanner,
         node: &QuadPatternNode,
@@ -1228,7 +1241,7 @@ impl BgpPlanner {
 /// Projects `exec` onto `projection`, omitting identity projections and embedding or swapping the
 /// projection into `exec` when possible (applying the same rewrites as DataFusion's
 /// `ProjectionPushdown` rule).
-fn project(
+pub(super) fn project(
     exec: Arc<dyn ExecutionPlan>,
     projection: Vec<(Arc<dyn PhysicalExpr>, String)>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {

@@ -37,6 +37,15 @@ pub(super) fn object_condition<'a>(
     }
 }
 
+/// The two variables that `filter` requires to be equal, as in `?a = ?b`.
+pub(super) fn equal_variables(filter: &Expr) -> Option<(&str, &str)> {
+    match comparison(filter)? {
+        (BuiltinName::Equal, left, right) => Some((variable(left)?, variable(right)?))
+            .filter(|(left, right)| left != right),
+        _ => None,
+    }
+}
+
 /// The function and the operands of `filter`, if it is a call of a function with two arguments,
 /// such as a SPARQL comparison.
 fn comparison(filter: &Expr) -> Option<(BuiltinName, &Expr, &Expr)> {
