@@ -69,6 +69,11 @@ impl FirstPollMetrics {
                     range_codes =
                         range_codes.saturating_add(hi.saturating_sub(*lo) as usize);
                 }
+                Keep::Ranges(ranges) => {
+                    range_codes = ranges.iter().fold(range_codes, |codes, range| {
+                        codes.saturating_add((range.end - range.start) as usize)
+                    });
+                }
             }
         }
         self.keeps_applied.add(keeps.len());
