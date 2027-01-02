@@ -3,6 +3,7 @@ use crate::quad_pattern::{QuadPattern, compute_quad_pattern_schema};
 use datafusion::arrow::datatypes::Fields;
 use datafusion::common::{DFSchema, DFSchemaRef, plan_err};
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use itertools::Itertools;
 use rdf_fusion_common::quads::{COL_GRAPH, COL_OBJECT, COL_PREDICATE, COL_SUBJECT};
 use rdf_fusion_common::{BlankNodeMatchingMode, DFResult};
 use rdf_fusion_common::{NamedNodePattern, Term, TermPattern, TriplePattern, Variable};
@@ -213,28 +214,83 @@ impl QuadPatternNode {
             },
             ..self.pattern.clone()
         };
+
+        // Retain the projected variables that are still unbound (in their order).
+        let fields = self.schema.fields().iter();
+        let bound = self.with_pattern(pattern, fields.map(|field| field.name()))?;
+        Ok((!bound.schema.fields().is_empty()).then_some(bound))
+    }
+
+    /// Returns a new [QuadPatternNode] with `variable` in place of the variable `replaced`, or `None`
+    /// if the pattern does not contain `replaced`.
+    ///
+    /// If the pattern also contains `variable`, a quad only matches with the same term in all
+    /// positions of the variable, which is projected once.
+    pub fn replace_variable(
+        &self,
+        replaced: &str,
+        variable: &Variable,
+    ) -> DFResult<Option<Self>> {
+        let triple = &self.pattern.triple_pattern;
+        let replace = |other: &Variable| {
+            let other_or_replaced = if other.as_str() == replaced {
+                variable
+            } else {
+                other
+            };
+            other_or_replaced.clone()
+        };
+        let replace_term = |pattern: &TermPattern| match pattern {
+            TermPattern::Variable(other) => replace(other).into(),
+            _ => pattern.clone(),
+        };
+        let pattern = QuadPattern {
+            graph_variable: self.pattern.graph_variable.as_ref().map(replace),
+            triple_pattern: TriplePattern {
+                subject: replace_term(&triple.subject),
+                predicate: match &triple.predicate {
+                    NamedNodePattern::Variable(other) => replace(other).into(),
+                    NamedNodePattern::NamedNode(_) => triple.predicate.clone(),
+                },
+                object: replace_term(&triple.object),
+            },
+            ..self.pattern.clone()
+        };
+        if pattern == self.pattern {
+            return Ok(None);
+        }
+
+        let fields = self.schema.fields().iter().map(|field| {
+            if field.name() == replaced {
+                variable.as_str()
+            } else {
+                field.name().as_str()
+            }
+        });
+        self.with_pattern(pattern, fields.unique()).map(Some)
+    }
+
+    /// Returns a [QuadPatternNode] for `pattern` that projects those of its variables that are in
+    /// `variables` (in their order).
+    fn with_pattern(
+        &self,
+        pattern: QuadPattern,
+        variables: impl Iterator<Item = impl AsRef<str>>,
+    ) -> DFResult<Self> {
         let unprojected = Self {
             storage_encoding: self.storage_encoding.clone(),
             schema: compute_quad_pattern_schema(&pattern, &self.storage_encoding),
             pattern,
             projection: None,
         };
-
-        // Retain the projected variables that are still unbound (in their order).
-        let projection = self
-            .schema
-            .fields()
-            .iter()
-            .filter_map(|field| {
+        let projection = variables
+            .filter_map(|variable| {
                 unprojected
                     .schema
-                    .index_of_column_by_name(None, field.name())
+                    .index_of_column_by_name(None, variable.as_ref())
             })
-            .collect::<Vec<_>>();
-        if projection.is_empty() {
-            return Ok(None);
-        }
-        unprojected.with_projection(projection).map(Some)
+            .collect();
+        unprojected.with_projection(projection)
     }
 
     /// The storage encoding of the [QuadPatternNode].
@@ -423,6 +479,63 @@ mod tests {
         );
         let bound = bind(&node, [("o", BlankNode::new_unchecked("b1").into())]);
         assert_eq!(bound, None);
+    }
+
+    /// Replaces a variable in `node` and returns the new pattern and its schema.
+    fn replace(
+        node: &QuadPatternNode,
+        replaced: &str,
+        variable: &str,
+    ) -> Option<(QuadPattern, Vec<String>)> {
+        let variable = Variable::new_unchecked(variable);
+        let node = node.replace_variable(replaced, &variable).unwrap()?;
+        let fields = node.schema().fields().iter().map(|f| f.name().clone());
+        Some((node.quad_pattern().clone(), fields.collect()))
+    }
+
+    #[test]
+    fn test_replace_variable() {
+        for (replaced, pattern, fields) in [
+            ("s", "?x ?p ?o", ["x", "p", "o"]),
+            ("p", "?s ?x ?o", ["s", "x", "o"]),
+            ("o", "?s ?p ?x", ["s", "p", "x"]),
+        ] {
+            let (replaced, schema) = replace(&spo(), replaced, "x").unwrap();
+            assert_eq!(replaced.triple_pattern.to_string(), pattern);
+            assert_eq!(schema, to_strings(&fields));
+        }
+        assert_eq!(replace(&spo(), "x", "y"), None);
+    }
+
+    #[test]
+    fn test_replace_variable_of_the_graph() {
+        let node = QuadPatternNode::new_all_quads(
+            QuadStorageEncoding::String,
+            ActiveGraph::AllGraphs,
+        );
+        let (pattern, schema) = replace(&node, COL_GRAPH, "x").unwrap();
+        assert_eq!(pattern.graph_variable, Some(Variable::new_unchecked("x")));
+        assert_eq!(schema, ["x", COL_SUBJECT, COL_PREDICATE, COL_OBJECT]);
+    }
+
+    #[test]
+    fn test_replace_variable_by_one_of_the_pattern() {
+        let (pattern, schema) = replace(&spo(), "o", "s").unwrap();
+        assert_eq!(pattern.triple_pattern.to_string(), "?s ?p ?s");
+        assert_eq!(schema, to_strings(&["s", "p"]));
+    }
+
+    #[test]
+    fn test_replace_variable_retains_projection() {
+        let node = spo().with_projection(vec![2, 0]).unwrap(); // [o, s]
+        for (replaced, variable, fields) in [
+            ("s", "x", vec!["o", "x"]),
+            ("s", "o", vec!["o"]),
+            ("p", "x", vec!["o", "s"]),
+        ] {
+            let (_, schema) = replace(&node, replaced, variable).unwrap();
+            assert_eq!(schema, to_strings(&fields), "{replaced} by {variable}");
+        }
     }
 
     #[test]

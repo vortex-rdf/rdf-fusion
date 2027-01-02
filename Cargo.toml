@@ -162,7 +162,7 @@ rdf-fusion-web = { version = "=0.4.0-dev", path = "lib/web" }
 # vortex-rdf 0.17.0 until it is on crates.io: a commit of its release pull request,
 # https://github.com/vortex-rdf/vortex-rdf/pull/264. Then drop this section.
 [patch.crates-io]
-vortex-rdf-core = { git = "https://github.com/vortex-rdf/vortex-rdf", rev = "0970c512cd5fa5a59022db10f95fc7d34f5d7da7" }
+vortex-rdf-core = { git = "https://github.com/vortex-rdf/vortex-rdf", rev = "aaafb98a82666c4eefb4bf6c493b96712cb4a4c9" }
 
 [profile.dev]
 # TODO: Remove once DF join estimation does not overflow

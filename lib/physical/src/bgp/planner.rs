@@ -1,4 +1,5 @@
 use super::estimate::VariableValues;
+use super::narrow_scans::BgpStorage;
 use crate::object_id::exec::{DecodeObjectIdsExec, ObjectIdDecodingExecProjection};
 use crate::quad_pattern::MaterializedQuadPatternExec;
 use async_trait::async_trait;
@@ -32,7 +33,8 @@ use rdf_fusion_encoding::object_id::is_object_id_data_type;
 use rdf_fusion_encoding::plain_term::PlainTermArray;
 use rdf_fusion_encoding::plain_term::decoders::DefaultPlainTermDecoder;
 use rdf_fusion_encoding::string::StringTermArray;
-use rdf_fusion_encoding::{QuadStorageEncoding, TermDecoder};
+use rdf_fusion_encoding::{QuadStorageEncoding, RdfFusionEncodings, TermDecoder};
+use rdf_fusion_extensions::storage::QuadStorageSnapshot;
 use rdf_fusion_logical::bgp::BgpNode;
 use rdf_fusion_logical::quad_pattern::QuadPatternNode;
 use std::borrow::Cow;
@@ -44,6 +46,9 @@ pub struct BgpPlanner {
     /// The planners that are used for planning quad patterns with bound variables. If empty, no
     /// variables are bound (see [`BgpPlanner::bind_single_row_values`]).
     quad_pattern_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
+    /// The storage that holds the quads. If missing, the filters do not narrow any scans (see
+    /// [`BgpPlanner::narrow_scans`]).
+    pub(super) storage: Option<BgpStorage>,
 }
 
 #[async_trait]
@@ -61,6 +66,19 @@ impl ExtensionPlanner for BgpPlanner {
             return Ok(None);
         };
 
+        let merged = self
+            .plan_with_merged_variables(
+                planner,
+                bgp,
+                physical_inputs,
+                session,
+                planning_ctx,
+            )
+            .await?;
+        if merged.is_some() {
+            return Ok(merged);
+        }
+
         let physical_inputs = self
             .bind_single_row_values(
                 planner,
@@ -70,7 +88,6 @@ impl ExtensionPlanner for BgpPlanner {
                 planning_ctx,
             )
             .await?;
-        let physical_inputs = physical_inputs.as_ref();
 
         if bgp.patterns.is_empty() {
             return Ok(Some(Arc::new(PlaceholderRowExec::new(Arc::new(
@@ -85,6 +102,11 @@ impl ExtensionPlanner for BgpPlanner {
             .flat_map(split_conjunction)
             .cloned()
             .collect();
+
+        let physical_inputs = self
+            .narrow_scans(logical_inputs, physical_inputs, &flat_filters)
+            .await?;
+        let physical_inputs = physical_inputs.as_ref();
 
         let mut top_level_needs: HashSet<String> = bgp
             .schema
@@ -372,6 +394,7 @@ impl BgpPlanner {
         Self {
             decoding_udf,
             quad_pattern_planners: Vec::new(),
+            storage: None,
         }
     }
 
@@ -382,6 +405,20 @@ impl BgpPlanner {
         planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
     ) -> Self {
         self.quad_pattern_planners = planners;
+        self
+    }
+
+    /// Sets the storage that holds the quads, which can narrow its scans by the filters whose
+    /// constants have the given `encodings`.
+    pub fn with_storage(
+        mut self,
+        snapshot: Arc<dyn QuadStorageSnapshot>,
+        encodings: RdfFusionEncodings,
+    ) -> Self {
+        self.storage = Some(BgpStorage {
+            snapshot,
+            encodings,
+        });
         self
     }
 
@@ -494,7 +531,7 @@ impl BgpPlanner {
     }
 
     /// Plans `node` with the first of the [`Self::quad_pattern_planners`] that supports it.
-    async fn plan_quad_pattern(
+    pub(super) async fn plan_quad_pattern(
         &self,
         planner: &dyn PhysicalPlanner,
         node: &QuadPatternNode,
@@ -1204,7 +1241,7 @@ impl BgpPlanner {
 /// Projects `exec` onto `projection`, omitting identity projections and embedding or swapping the
 /// projection into `exec` when possible (applying the same rewrites as DataFusion's
 /// `ProjectionPushdown` rule).
-fn project(
+pub(super) fn project(
     exec: Arc<dyn ExecutionPlan>,
     projection: Vec<(Arc<dyn PhysicalExpr>, String)>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {

@@ -4,6 +4,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
 use rdf_fusion::common::Term;
+use rdf_fusion::common::config::{OptimizationLevel, RdfFusionOptions};
 use rdf_fusion::execution::results::QueryResults;
 use rdf_fusion::execution::sparql::QueryOptions;
 use std::collections::BTreeSet;
@@ -148,6 +149,83 @@ async fn sum_and_avg_are_zero_without_values_but_unbound_with_only_unbound_value
         query(&ctx, &only_unbound_in_group_2).await,
         ["g=1 sum=4 avg=4", "g=2"]
     );
+}
+
+/// Without the optimizer, this goes through all pairs of a feature and an offer. Otherwise, the
+/// offers of each product are aggregated once.
+#[tokio::test]
+async fn aggregates_without_the_rows_of_a_subquery_are_the_same_at_all_optimization_levels()
+ {
+    // A product has the features that divide its number. So all products have feature 1, and no
+    // offer remains for it. Product 42 has neither feature 4 nor 5, whose sums are an error.
+    let mut ttl = "@prefix ex: <http://example.org/> .\n".to_owned();
+    for product in 1..=60 {
+        for feature in (1..=7).filter(|feature| product % feature == 0) {
+            ttl += &format!("ex:product{product} ex:feature {feature} .\n");
+        }
+        for offer in 0..product % 4 {
+            let price = match product {
+                42 => "'unknown'".to_owned(),
+                _ => format!("{}", product * 10 + offer),
+            };
+            let offer = format!("ex:offer{product}_{offer}");
+            ttl +=
+                &format!("{offer} ex:product ex:product{product} ; ex:price {price} .\n");
+        }
+    }
+    let pairs = "{ SELECT DISTINCT ?feature { ?p ex:feature ?feature } }
+        ?offer ex:product ?product ; ex:price ?price .
+        FILTER NOT EXISTS { ?product ex:feature ?feature }";
+    let queries = [
+        format!(
+            "SELECT ?feature (COUNT(*) AS ?offers) (SUM(?price) AS ?sum) (AVG(?price) AS ?avg)
+                (MIN(?price) AS ?min) (MAX(?price) AS ?max)
+            {{ {pairs} }} GROUP BY ?feature ORDER BY ?feature"
+        ),
+        // The product identifies a row, and is also counted.
+        format!(
+            "SELECT ?name (COUNT(?product) AS ?products) (MAX(STR(?product)) AS ?last)
+            {{ {pairs} }} GROUP BY (STR(?feature) AS ?name) ORDER BY ?name"
+        ),
+        // Without any aggregate, these are the features for which an offer remains.
+        format!("SELECT ?feature {{ {pairs} }} GROUP BY ?feature ORDER BY ?feature"),
+    ]
+    .map(|query| format!("PREFIX ex: <http://example.org/> {query}"));
+
+    let mut answers = Vec::new();
+    for level in [
+        OptimizationLevel::None,
+        OptimizationLevel::Default,
+        OptimizationLevel::Full,
+    ] {
+        let mut options = RdfFusionOptions::default();
+        options.execution.optimization_level = level;
+        let mut config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(8);
+        config.options_mut().extensions.insert(options);
+        let ctx = StoreTestContext::new_in_memory_with_config(config);
+        ctx.load_ttl_str(&ttl).await;
+
+        let mut answers_at_level = Vec::new();
+        for text in &queries {
+            let (_, plan) = ctx.get_query_plans(text).await;
+            let is_optimized = level != OptimizationLevel::None;
+            assert_eq!(plan.contains("AggregateExceptExec"), is_optimized, "{plan}");
+            answers_at_level.push(query(&ctx, text).await);
+        }
+        answers.push(answers_at_level);
+    }
+    for (query, first) in answers[0].iter().zip([
+        "feature=2 offers=60 sum=18345 avg=305.75 min=10 max=592",
+        "name=2 products=60 last=http://example.org/product9",
+        "feature=2",
+    ]) {
+        assert_eq!(query.len(), 6, "{query:?}");
+        assert_eq!(query[0], first);
+    }
+    assert_eq!(answers[1], answers[0]);
+    assert_eq!(answers[2], answers[0]);
 }
 
 /// Executes the `query` and returns one line per solution, without unbound variables. Expects

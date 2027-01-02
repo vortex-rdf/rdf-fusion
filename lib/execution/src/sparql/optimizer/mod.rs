@@ -45,6 +45,7 @@ use datafusion::physical_optimizer::output_requirements::OutputRequirements;
 use datafusion::physical_plan::ExecutionPlan;
 use rdf_fusion_common::DFResult;
 use rdf_fusion_extensions::RdfFusionContextView;
+use rdf_fusion_logical::aggregate_except::AggregateExceptRule;
 use rdf_fusion_logical::bgp::BgpPushdownRule;
 use rdf_fusion_logical::expr::SimplifySparqlExpressionsRule;
 use rdf_fusion_logical::lowering::RdfFusionLoweringRule;
@@ -56,12 +57,16 @@ type PhysicalOptimizerRuleRef = Arc<dyn PhysicalOptimizerRule + Send + Sync>;
 /// Creates a list of optimizer rules based on the given `optimization_level`.
 ///
 /// All levels start with the rules that lower the SPARQL-specific logical plan nodes into
-/// DataFusion nodes. The levels differ in the DataFusion optimizer rules that run afterward:
+/// DataFusion nodes. The levels differ in the optimizer rules that run afterward:
 ///
 /// - [`OptimizationLevel::None`] only runs the rules that are necessary for executing a query.
 /// - [`OptimizationLevel::Default`] runs the subset of DataFusion's rules that changes plans
-///   created for SPARQL queries.
-/// - [`OptimizationLevel::Full`] runs all of DataFusion's rules ([`Optimizer::new`]).
+///   created for SPARQL queries, and [`AggregateExceptRule`].
+/// - [`OptimizationLevel::Full`] runs all of DataFusion's rules ([`Optimizer::new`]), and
+///   [`AggregateExceptRule`].
+///
+/// [`AggregateExceptRule`] runs last, as it looks for the joins that the other rules make of
+/// `FILTER NOT EXISTS`.
 pub fn create_optimizer_rules(
     context: RdfFusionContextView,
     optimization_level: OptimizationLevel,
@@ -86,11 +91,13 @@ pub fn create_optimizer_rules(
             rules.push(simplify_sparql_expressions());
             rules.extend(create_default_datafusion_optimizers());
             rules.push(simplify_sparql_expressions());
+            rules.push(Arc::new(AggregateExceptRule));
         }
         OptimizationLevel::Full => {
             rules.push(simplify_sparql_expressions());
             rules.extend(Optimizer::new().rules);
             rules.push(simplify_sparql_expressions());
+            rules.push(Arc::new(AggregateExceptRule));
         }
     }
 

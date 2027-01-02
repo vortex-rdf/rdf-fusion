@@ -37,12 +37,14 @@ use datafusion::physical_plan::{
 };
 use first_poll::{FirstPoll, FirstPollMetrics, PreparedScan};
 use futures::{StreamExt, TryStreamExt};
+use itertools::Itertools;
 use rdf_fusion_common::QuadPattern;
+use rdf_fusion_extensions::storage::ObjectCondition;
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
-use vortex_rdf_core::{ViewStatistics, VortexRdfError, VortexRdfStore};
+use vortex_rdf_core::{Keep, QuadColumn, ViewStatistics, VortexRdfError, VortexRdfStore};
 
 /// The metric counting the rows read from vortex-rdf, before the per-batch checks (repeated
 /// variables and `hash_lookup`).
@@ -66,10 +68,11 @@ pub(crate) struct ScanOptions {
 ///
 /// The match (at planning) has bound the pattern's constants and, where it can, its graph. The
 /// first poll of any partition narrows the view once, for all partitions:
-/// - it keeps the active graphs the match could not express, and the codes that the dynamic
-///   filters pushed into the scan (e.g., by a hash join) still admit; on a view an index
-///   serves, vortex-rdf keeps the rows by the cheapest of a search of the index's run, the kept
-///   subjects located in the subject-sorted base, or a pass over the run;
+/// - it keeps the active graphs the match could not express, the objects that can meet the filters
+///   of the query (see [`ObjectCondition`]), and the codes that the dynamic filters pushed into
+///   the scan (e.g., by a hash join) still admit; on a view an index serves, vortex-rdf keeps the
+///   rows by the cheapest of a search of the index's run, the kept subjects located in the
+///   subject-sorted base, or a pass over the run;
 /// - with a `fetch`, it takes the view's first `fetch` rows, unless a repeated variable or a
 ///   `hash_lookup` is checked per batch;
 /// - it cuts the view into contiguous partitions, in the view's order.
@@ -92,11 +95,16 @@ pub struct VortexQuadScanExec {
     /// The view the pattern's constants matched.
     view: VortexRdfStore,
     resolved: Arc<ResolvedPattern>,
+    /// The conditions that the scan was narrowed by while planning, as displayed.
+    conditions: Vec<ObjectCondition>,
+    /// The objects that can meet the conditions. The first poll keeps them together with the other
+    /// keeps, as vortex-rdf plans all keeps of a view at once.
+    object_keep: Option<Keep>,
     schema: SchemaRef,
     options: ScanOptions,
     /// The id of the dictionary that the scan's ids are codes of.
     dictionary_id: u64,
-    /// The view's statistics, taken at planning.
+    /// The view's statistics, taken at planning, with only the objects of `object_keep`.
     view_statistics: ViewStatistics,
     /// The most rows the scan's consumer needs (a pushed-down `LIMIT`).
     fetch: Option<usize>,
@@ -142,6 +150,8 @@ impl VortexQuadScanExec {
             pattern,
             view,
             resolved: Arc::new(resolved),
+            conditions: Vec::new(),
+            object_keep: None,
             schema,
             options,
             dictionary_id,
@@ -152,6 +162,34 @@ impl VortexQuadScanExec {
             first_poll: Arc::new(OnceCell::new()),
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    /// The conditions that the scan was narrowed by.
+    pub(crate) fn conditions(&self) -> &[ObjectCondition] {
+        &self.conditions
+    }
+
+    /// The scan of only the objects in `keep`, which can meet the `conditions`. Counts its rows
+    /// if an index finds them, and reads none.
+    pub(crate) async fn narrowed(
+        &self,
+        conditions: Vec<ObjectCondition>,
+        keep: Keep,
+    ) -> Result<Self, VortexStorageError> {
+        // Boxed, as vortex-rdf's view futures are large (see `first_poll::waited`).
+        let view = Box::pin(self.view.keep(QuadColumn::O, &keep)).await?;
+        let view_statistics = view.view_statistics();
+        let partitions = partition_count(
+            self.options.target_partitions,
+            view_statistics.rows.upper_bound,
+            self.options.min_rows_per_partition,
+        );
+        Ok(Self {
+            conditions,
+            object_keep: Some(keep),
+            view_statistics,
+            ..self.with_partitions(partitions)
         })
     }
 
@@ -199,8 +237,9 @@ impl VortexQuadScanExec {
         }
     }
 
-    /// Whether the scan emits every row of its view: no residual equality drops rows, and no
-    /// keep narrows the view at the first poll (neither a graph keep nor a dynamic filter's).
+    /// Whether the scan emits every row that its view's statistics count: no residual equality
+    /// drops rows, and no keep that they leave out narrows the view at the first poll (neither a
+    /// graph keep nor a dynamic filter's).
     fn emits_whole_view(&self) -> bool {
         self.resolved.equalities.is_empty()
             && self.resolved.graph_keep.is_none()
@@ -212,6 +251,7 @@ impl VortexQuadScanExec {
         FirstPoll {
             view: self.view.clone(),
             resolved: Arc::clone(&self.resolved),
+            object_keep: self.object_keep.clone(),
             dynamic_filters: self.dynamic_filters.clone(),
             fetch: self.fetch,
             partitions: self.partitions,
@@ -237,6 +277,7 @@ impl Debug for VortexQuadScanExec {
         f.debug_struct("VortexQuadScanExec")
             .field("pattern", &self.pattern)
             .field("resolved", &self.resolved)
+            .field("conditions", &self.conditions)
             .field("options", &self.options)
             .field("view_statistics", &self.view_statistics)
             .field("fetch", &self.fetch)
@@ -258,6 +299,9 @@ impl DisplayAs for VortexQuadScanExec {
                 }
                 write!(f, ", triple_pattern=[{}]", self.pattern.triple_pattern)?;
                 write!(f, ", blank_node_mode={}", self.pattern.blank_node_mode)?;
+                if !self.conditions.is_empty() {
+                    write!(f, ", object=[{}]", self.conditions.iter().join(", "))?;
+                }
                 write!(f, ", served={served}")?;
                 let bound = self.view_statistics.rows;
                 let rows = planned_rows(&self.view_statistics, &self.resolved);

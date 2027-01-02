@@ -1,6 +1,6 @@
 use crate::RdfFusionExprBuilderContext;
 use crate::encoding::object_id::encode_object_id_constant;
-use crate::expr::scalars::try_extract_scalar_term;
+use crate::expr::try_extract_scalar_term;
 use crate::expr::{expr_data_type, expr_data_type_and_nullable};
 use crate::expr_builder_context::decide_input_encoding;
 use datafusion::common::{ScalarValue, plan_datafusion_err, plan_err};

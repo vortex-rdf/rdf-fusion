@@ -2,7 +2,8 @@
 
 use datafusion::physical_plan::displayable;
 use futures::StreamExt;
-use rdf_fusion::common::{GraphName, NamedNode, Quad, RdfFormat};
+use rdf_fusion::common::vocab::xsd;
+use rdf_fusion::common::{GraphName, Literal, NamedNode, Quad, RdfFormat, Term};
 use rdf_fusion::execution::RdfFusionContextBuilder;
 use rdf_fusion::execution::results::QueryResults;
 use rdf_fusion::execution::sparql::QueryOptions;
@@ -356,6 +357,273 @@ async fn a_pattern_with_a_repeated_variable_is_joined_first() {
             .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
         assert!(scans.is_sorted(), "{mode:?}:\n{plan}");
         assert_eq!(answers(&store, query).await.len(), 20, "{mode:?}");
+    }
+}
+
+/// 4,200 reviews, each of one of 300 products and with one of 84 dates in 2008: 350 in every month.
+fn reviews() -> Vec<Quad> {
+    let node = |name: &str| NamedNode::new_unchecked(format!("http://ex/{name}"));
+    (0..4_200)
+        .flat_map(|i| {
+            let date = format!("2008-{:02}-{:02}", i % 12 + 1, i % 28 + 1);
+            let objects: [(&str, Term); 2] = [
+                ("of", node(&format!("product{}", i % 300)).into()),
+                ("date", Literal::new_typed_literal(date, xsd::DATE).into()),
+            ];
+            objects.map(|(p, o)| {
+                let review = node(&format!("review{i}"));
+                Quad::new(review, node(p), o, GraphName::DefaultGraph)
+            })
+        })
+        .collect()
+}
+
+/// The part of `plan` that describes the scan of `<http://ex/{p}>`.
+fn scan_of<'a>(plan: &'a str, p: &str) -> &'a str {
+    plan.lines()
+        .find(|line| line.contains(&format!("<http://ex/{p}>")))
+        .expect("a scan")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_on_an_object_narrows_its_scan() {
+    let query = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?product (COUNT(?review) AS ?c) WHERE {
+            ?review <http://ex/of> ?product ; <http://ex/date> ?date
+            FILTER(?date >= '2008-02-01'^^xsd:date && ?date < '2008-03-01'^^xsd:date)
+        } GROUP BY ?product";
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let store = vortex_store_from_quads(
+            reviews(),
+            vec![IndexType::SecondaryByCopy],
+            mode,
+            1,
+            RdfFusionContextBuilder::new(),
+        )
+        .await
+        .unwrap();
+        let plan = physical_plan(&store, query).await;
+        // The reviews of February are counted while planning. So the join starts with them.
+        let scan = scan_of(&plan, "date");
+        assert!(scan.contains("rows=350 (exact)"), "{mode:?}:\n{plan}");
+        let scans = ["date", "of"]
+            .map(|p| plan.find(&format!("<http://ex/{p}>")).expect("a scan"));
+        assert!(scans.is_sorted(), "{mode:?}:\n{plan}");
+        // Every twelfth review is of February: of the products 1, 13, ..., 289.
+        let rows = answers(&store, query).await;
+        assert_eq!(rows.len(), 300 / 12, "{mode:?}");
+        assert!(
+            rows.iter().all(|row| row.contains("?c=\"14\"")),
+            "{mode:?}: {rows:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_that_equates_two_variables_joins_them_by_their_ids() {
+    // Queries, and whether the variables are equal only if they are the same term.
+    let queries = [
+        // The objects of `ex:feature` are IRIs.
+        (
+            "SELECT ?other (COUNT(?b) AS ?c) {
+                ex:p1 ex:feature ?a . ?other ex:feature ?b FILTER(?a = ?b) } GROUP BY ?other",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:feature ?a . ?y ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        // Only one of the variables is never a literal: the subject, the graph, or the feature.
+        (
+            "SELECT ?x ?b ?n { ?x ex:like ?a . ?b ex:number ?n FILTER(?a = ?b) }",
+            true,
+        ),
+        (
+            "SELECT ?g ?x { GRAPH ?g { ?x ex:number 1 . ?y ex:like ?b FILTER(?b = ?g) } }",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:like ?a . ?y ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        // In one pattern, in connected patterns, and for more than two variables.
+        (
+            "SELECT * { ?x ex:like ?y ; ex:number 1 FILTER(?x = ?y) }",
+            true,
+        ),
+        (
+            "SELECT ?b { ?x ex:like ?a ; ex:feature ?b FILTER(?a = ?b) }",
+            true,
+        ),
+        (
+            "SELECT * { ?x ex:feature ?a . ?y ex:feature ?b . ?z ex:like ?c
+                FILTER(?a = ?b && ?c = ?b) }",
+            true,
+        ),
+        // The other filters still hold.
+        (
+            "SELECT ?x ?y { ?x ex:feature ?a . ?y ex:feature ?b
+                FILTER(?a = ?b && STR(?x) < STR(?y) && STRENDS(STR(?b), '3')) }",
+            true,
+        ),
+        // Of `1` and `01`, which are equal, each is joined with both.
+        (
+            "SELECT * { ?x ex:number ?a . ?y ex:number ?b FILTER(?a = ?b) }",
+            false,
+        ),
+        (
+            "SELECT * { ?x ex:like ?a . ?y ex:number ?b FILTER(?a = ?b) }",
+            false,
+        ),
+    ];
+    let products = (0..40).fold(
+        "@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> ."
+            .to_owned(),
+        |trig, i| {
+            let (feature, liked) = (i % 7, i % 5);
+            format!(
+                "{trig}
+                ex:p{i} ex:feature ex:f{feature}, ex:f{} ; ex:number {liked}, 0{feature} ;
+                    ex:like ex:p{i}, ex:p{liked}, ex:f{liked}, ex:g1, {liked}, _:b{liked} .
+                GRAPH ex:g{liked} {{
+                    ex:p{i} ex:number {feature} ; ex:like ex:g{liked}, ex:g1, {liked} }}",
+                feature + 1,
+            )
+        },
+    );
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let (vortex, memory) = stores(&products, 1, mode).await;
+        for (query, by_id) in queries {
+            let query = format!("PREFIX ex: <http://ex/> {query}");
+            let expected = answers(&memory, &query).await;
+            assert!(!expected.is_empty(), "{query}");
+            assert_eq!(
+                answers(&vortex, &query).await,
+                expected,
+                "{mode:?}, {query}"
+            );
+
+            let plan = physical_plan(&vortex, &query).await;
+            assert_eq!(!plan.contains("EQ("), by_id, "{mode:?}, {query}:\n{plan}");
+            if by_id {
+                assert!(!plan.contains("NestedLoop"), "{mode:?}, {query}:\n{plan}");
+            }
+        }
+    }
+}
+
+/// Objects of `ex:value` whose comparisons differ between datatypes, lexical forms and kinds.
+const ODD_VALUES: [&str; 62] = [
+    "5",
+    "4",
+    "6",
+    "-5",
+    "0",
+    "5.0",
+    "4.999999999999999999",
+    "5.000000000000000001",
+    "5e0",
+    "4.9e0",
+    "5.1e0",
+    "'05'^^xsd:integer",
+    "'+5'^^xsd:integer",
+    "' 5 '^^xsd:integer",
+    "'-0'^^xsd:integer",
+    "'99999999999999999999'^^xsd:integer",
+    "'9223372036854775807'^^xsd:integer",
+    "'5'^^xsd:int",
+    "'5'^^xsd:long",
+    "'5'^^xsd:unsignedByte",
+    "'4'^^xsd:nonNegativeInteger",
+    "'6'^^xsd:positiveInteger",
+    "'five'^^xsd:integer",
+    "''^^xsd:integer",
+    "'5.0'^^xsd:integer",
+    "'.5'^^xsd:decimal",
+    "'5.'^^xsd:decimal",
+    "'5e0'^^xsd:decimal",
+    "'5'^^xsd:float",
+    "'4.9999999'^^xsd:float",
+    "'5.0000001'^^xsd:float",
+    "'0.1'^^xsd:float",
+    "'0.1'^^xsd:double",
+    "0.1",
+    "'-0'^^xsd:float",
+    "'NaN'^^xsd:float",
+    "'NaN'^^xsd:double",
+    "'INF'^^xsd:float",
+    "'INF'^^xsd:double",
+    "'-INF'^^xsd:double",
+    "'1e400'^^xsd:double",
+    "true",
+    "false",
+    "'5'",
+    "'5'@en",
+    "'2008-02-01'",
+    "'2008-02-01'^^xsd:date",
+    "'2008-01-31'^^xsd:date",
+    "'2008-02-02'^^xsd:date",
+    "'2008-02-01Z'^^xsd:date",
+    "'2008-02-01+14:00'^^xsd:date",
+    "'2008-02-01-14:00'^^xsd:date",
+    "'-2008-02-01'^^xsd:date",
+    "'12008-02-01'^^xsd:date",
+    "'2008-02-30'^^xsd:date",
+    "'2008-02-01T00:00:00'^^xsd:dateTime",
+    "'2008-01-31T24:00:00'^^xsd:dateTime",
+    "'2008-02-01T00:00:00Z'^^xsd:dateTime",
+    "'2008-02-01T00:00:00.0000001'^^xsd:dateTime",
+    "'2008'^^xsd:gYear",
+    "ex:iri",
+    "[]",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrowed_scans_keep_every_answer() {
+    let constants = [
+        "5",
+        "5.0",
+        "5e0",
+        "'5'^^xsd:float",
+        "0.1",
+        "'0.1'^^xsd:float",
+        "'NaN'^^xsd:double",
+        "'INF'^^xsd:double",
+        "'five'^^xsd:integer",
+        "'5'",
+        "'2008-02-01'^^xsd:date",
+        "'2008-02-01Z'^^xsd:date",
+        "'2008-02-01T00:00:00'^^xsd:dateTime",
+        "'2008-02-01T00:00:00+02:00'^^xsd:dateTime",
+    ];
+    let prefixes = "PREFIX ex: <http://ex/>
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let trig = ODD_VALUES.iter().enumerate().fold(
+        "@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> ."
+            .to_owned(),
+        |trig, (i, value)| format!("{trig}\nex:s{i} ex:value {value} ; ex:kind ex:k ."),
+    );
+    for mode in [VortexOpenMode::FileBacked, VortexOpenMode::InMemory] {
+        let (vortex, memory) = stores(&trig, 1, mode).await;
+        for constant in constants {
+            for operator in ["<", "<=", ">", ">=", "=", "!="] {
+                for filter in [
+                    format!("?value {operator} {constant}"),
+                    format!("{constant} {operator} ?value"),
+                ] {
+                    let query = format!(
+                        "{prefixes} SELECT ?s ?value WHERE {{
+                            ?s ex:value ?value ; ex:kind ex:k FILTER({filter}) }}"
+                    );
+                    let expected = answers(&memory, &query).await;
+                    assert_eq!(
+                        answers(&vortex, &query).await,
+                        expected,
+                        "{mode:?}, {filter}"
+                    );
+                }
+            }
+        }
     }
 }
 

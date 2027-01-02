@@ -19,7 +19,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1874901"
+          "value": "1.1874899"
         }
       },
       {
@@ -30,7 +30,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1874901"
+          "value": "1.1874899"
         }
       },
       {
@@ -41,7 +41,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1874901"
+          "value": "1.1874899"
         }
       },
       {
@@ -52,7 +52,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1874901"
+          "value": "1.1874899"
         }
       },
       {
@@ -63,7 +63,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1874901"
+          "value": "1.1874899"
         }
       },
       {
@@ -85,7 +85,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1813656"
+          "value": "1.1813651"
         }
       },
       {
@@ -96,7 +96,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.129555"
+          "value": "1.1295544"
         }
       },
       {
@@ -107,7 +107,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.1218351"
+          "value": "1.1218349"
         }
       },
       {
@@ -118,7 +118,7 @@ expression: "run_select_query(&store, &query_str).await"
         "priceRatio": {
           "datatype": "http://www.w3.org/2001/XMLSchema#float",
           "type": "literal",
-          "value": "1.0916777"
+          "value": "1.0916774"
         }
       }
     ]

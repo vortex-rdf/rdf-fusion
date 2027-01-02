@@ -1,18 +1,23 @@
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{JoinSide, JoinType, NullEquality, Statistics};
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, build_join_schema};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, HashJoinExecBuilder, PartitionMode,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs};
+use datafusion::physical_plan::{
+    ExecutionPlan, StatisticsArgs, replace_children_if_necessary,
+};
 use rdf_fusion_common::DFResult;
+use rdf_fusion_physical::aggregate_except::AggregateExceptExec;
 use rdf_fusion_physical::object_id::exec::DecodeObjectIdsExec;
 use std::sync::Arc;
 
@@ -30,6 +35,9 @@ use std::sync::Arc;
 /// outer triple patterns binds nothing but a join key, such as `?product a <type>`, a `RightSemi`
 /// join on a second scan of that pattern can drop the others. The rule adds it if that leaves
 /// fewer rows to build on, and compares the outer pattern with these rows.
+///
+/// An [`AggregateExceptExec`] replaces such a join below an aggregate, and the rule drops rows of its
+/// subquery in the same way.
 #[derive(Debug, Default)]
 pub struct ExistenceJoinSelection(JoinSelection);
 
@@ -58,8 +66,11 @@ impl PhysicalOptimizerRule for ExistenceJoinSelection {
         let plan = if context.config_options().optimizer.join_reordering {
             plan
         } else {
-            plan.transform_up(|plan| build_on_smaller_input(plan, context))
-                .data()?
+            plan.transform_up(|plan| {
+                build_on_smaller_input(plan, context)?
+                    .transform_data(|plan| narrow_excluded_pairs(plan, context))
+            })
+            .data()?
         };
         self.0.optimize_with_context(plan, context)
     }
@@ -92,7 +103,16 @@ fn build_on_smaller_input(
     }
 
     let outer = context.compute_statistics(join.left(), &StatisticsArgs::new())?;
-    let (subquery, size) = narrow_subquery(join, context)?;
+    // Rows with a NULL key would be dropped too, so they must not affect the result.
+    let ignores_nulls =
+        !join.null_aware && join.null_equality() == NullEquality::NullEqualsNothing;
+    let keys = if ignores_nulls { join.on() } else { &[] };
+    let keys = keys.iter().filter_map(|(outer_key, subquery_key)| {
+        let outer_key = outer_key.downcast_ref::<Column>()?;
+        Some((join.left(), outer_key.index(), Arc::clone(subquery_key)))
+    });
+    let (subquery, size) =
+        narrow_subquery(join.right(), keys, *join.partition_mode(), context)?;
     if !is_larger(&outer, &size) {
         return Ok(Transformed::no(plan));
     }
@@ -114,6 +134,29 @@ fn build_on_smaller_input(
     Ok(Transformed::yes(join.swap_inputs(mode)?))
 }
 
+/// Drops the pairs that an [`AggregateExceptExec`] leaves out for a group or a row it does not have.
+fn narrow_excluded_pairs(
+    plan: Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
+) -> DFResult<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(aggregate) = plan.downcast_ref::<AggregateExceptExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let excluded = aggregate.excluded();
+    let schema = excluded.schema();
+    let keys = aggregate.keys().zip(schema.fields()).enumerate();
+    let keys = keys.map(|(index, ((input, key), field))| {
+        (input, key, Arc::new(Column::new(field.name(), index)) as _)
+    });
+    let (narrowed, _) = narrow_subquery(excluded, keys, PartitionMode::Auto, context)?;
+    if Arc::ptr_eq(&narrowed, excluded) {
+        return Ok(Transformed::no(plan));
+    }
+    let mut children: Vec<_> = plan.children().into_iter().cloned().collect();
+    children[2] = narrowed;
+    replace_children_if_necessary(plan, children).map(Transformed::yes)
+}
+
 /// Compares two inputs as [`JoinSelection`] does: by their sizes in bytes if both are known,
 /// otherwise by their row counts. Unknown statistics never swap a join.
 fn is_larger(left: &Statistics, right: &Statistics) -> bool {
@@ -129,29 +172,28 @@ fn is_larger(left: &Statistics, right: &Statistics) -> bool {
     }
 }
 
-/// Drops rows of the subquery of `join` that no outer row can match, if that leaves fewer rows to
-/// build on. Returns the subquery and the expected size of what has to be built for it.
-fn narrow_subquery(
-    join: &HashJoinExec,
+/// Drops rows of the `subquery` that no outer row can match, if that leaves fewer rows to build on.
+/// Returns the subquery and the expected size of what has to be built for it.
+///
+/// Each of the `keys` is a column of an outer plan, and the column of the subquery that must equal it.
+/// A row of the subquery with a NULL key must not affect the result.
+fn narrow_subquery<'a>(
+    subquery: &Arc<dyn ExecutionPlan>,
+    keys: impl Iterator<Item = (&'a Arc<dyn ExecutionPlan>, usize, PhysicalExprRef)>,
+    mode: PartitionMode,
     context: &dyn PhysicalOptimizerContext,
 ) -> DFResult<(Arc<dyn ExecutionPlan>, Arc<Statistics>)> {
     let args = StatisticsArgs::new();
-    let subquery = Arc::clone(join.right());
+    let subquery = Arc::clone(subquery);
     let size = context.compute_statistics(&subquery, &args)?;
-    // Rows with a NULL key would be dropped too, so they must not affect the result.
-    let ignores_nulls =
-        !join.null_aware && join.null_equality() == NullEquality::NullEqualsNothing;
-    let (true, Some(&rows)) = (ignores_nulls, size.num_rows.get_value()) else {
+    let Some(&rows) = size.num_rows.get_value() else {
         return Ok((subquery, size));
     };
 
     let mut fewest_rows = rows as f64;
     let mut narrowing = None;
-    for (outer_key, subquery_key) in join.on() {
-        let Some(scan) = outer_key
-            .downcast_ref::<Column>()
-            .and_then(|key| find_key_scan(join.left(), key.index()))
-        else {
+    for (outer, outer_key, subquery_key) in keys {
+        let Some(scan) = find_key_scan(outer, outer_key) else {
             continue;
         };
         let scan_size = context.compute_statistics(scan, &args)?;
@@ -177,9 +219,9 @@ fn narrow_subquery(
     // The outer side also executes the scan, which holds state such as its dynamic filters.
     let scan = Arc::clone(scan).reset_state()?;
     let scan_key = Column::new(scan.schema().field(0).name(), 0);
-    let on = vec![(Arc::new(scan_key) as _, Arc::clone(subquery_key))];
+    let on = vec![(Arc::new(scan_key) as _, subquery_key)];
     let narrowed = HashJoinExecBuilder::new(scan, subquery, on, JoinType::RightSemi)
-        .with_partition_mode(*join.partition_mode())
+        .with_partition_mode(mode)
         .build_exec()?;
     // Without a distinct count, all of the subquery's rows may remain.
     if !is_estimated {
@@ -223,6 +265,9 @@ fn find_key_scan(
         (projection.input(), column.index())
     } else if let Some(decode) = plan.downcast_ref::<DecodeObjectIdsExec>() {
         (decode.input(), decode.retained_input_column(column)?)
+    } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        let (key, _) = aggregate.group_expr().expr().get(column)?;
+        (aggregate.input(), key.downcast_ref::<Column>()?.index())
     } else {
         let is_scan = plan.children().is_empty();
         return (is_scan && plan.schema().fields().len() == 1).then_some(plan);
@@ -259,6 +304,7 @@ mod tests {
     use datafusion::common::stats::Precision;
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::filter::FilterExecBuilder;
     use datafusion::physical_plan::test::exec::StatisticsExec;
     use datafusion::physical_plan::union::UnionExec;
@@ -611,6 +657,64 @@ mod tests {
             assert!(plan.contains("RightAnti"), "not swapped: {plan}");
             assert!(!plan.contains("RightSemi"), "narrowed: {plan}");
         }
+    }
+
+    /// An aggregate over all pairs of `features` and an offer for the products of a type, except the
+    /// pairs that the features of the products list.
+    #[test]
+    fn narrows_the_pairs_that_an_aggregate_leaves_out() {
+        let optimize = |features: usize| {
+            let offers = offers_for(products_of_type());
+            let product = Column::new_with_schema("product", &offers.schema()).unwrap();
+            let product = (Arc::new(product) as _, "product".to_owned());
+            let schema = offers.schema();
+            let products = AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(vec![product]),
+                vec![],
+                vec![],
+                offers,
+                schema,
+            );
+            let features = scan(features, &[("feature", Some(features))]);
+            let schema = features.schema();
+            let plan = AggregateExceptExec::new(
+                features,
+                Arc::new(products.unwrap()),
+                scan(500, &[("feature", Some(50)), ("product", Some(100))]),
+                vec![0],
+                vec![0],
+                vec![],
+                schema,
+            );
+            ExistenceJoinSelection::new()
+                .optimize(Arc::new(plan), &single_partition_config(false))
+                .unwrap()
+        };
+        // The 10 products have 50 of the 500 features.
+        assert_snapshot!(plan_str(&optimize(50)), @"
+        AggregateExceptExec: gby=[feature@0], aggr=[], keys=[feature@0]
+          StatisticsExec: col_count=1, row_count=Inexact(50)
+          AggregateExec: mode=Partial, gby=[product@1 as product], aggr=[]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product@0, product@1)], projection=[offer@1, product@0]
+              StatisticsExec: col_count=1, row_count=Inexact(10)
+              StatisticsExec: col_count=2, row_count=Inexact(1000)
+          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(product@0, product@1)]
+            StatisticsExec: col_count=1, row_count=Inexact(10)
+            StatisticsExec: col_count=2, row_count=Inexact(500)
+        ");
+        // The 2 features belong to 20 products.
+        assert_snapshot!(plan_str(&optimize(2)), @"
+        AggregateExceptExec: gby=[feature@0], aggr=[], keys=[feature@0]
+          StatisticsExec: col_count=1, row_count=Inexact(2)
+          AggregateExec: mode=Partial, gby=[product@1 as product], aggr=[]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product@0, product@1)], projection=[offer@1, product@0]
+              StatisticsExec: col_count=1, row_count=Inexact(10)
+              StatisticsExec: col_count=2, row_count=Inexact(1000)
+          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(feature@0, feature@0)]
+            StatisticsExec: col_count=1, row_count=Inexact(2)
+            StatisticsExec: col_count=2, row_count=Inexact(500)
+        ");
     }
 
     /// A scan holds the state of its execution, such as the dynamic filters of the joins above it.
