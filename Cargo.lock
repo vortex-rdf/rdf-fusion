@@ -5987,6 +5987,7 @@ dependencies = [
  "datafusion",
  "foldhash 0.2.0",
  "futures",
+ "itertools 0.15.0",
  "oxrdfio",
  "rdf-fusion-common",
  "rdf-fusion-encoding",

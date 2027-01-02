@@ -2,6 +2,7 @@
 
 use crate::VortexObjectIdDictionary;
 use crate::error::VortexStorageError;
+use crate::object_conditions::term_predicate;
 use crate::pattern::resolve_pattern;
 use crate::scan::{ScanOptions, VortexQuadScanExec};
 use crate::statistics::MIN_ROWS_PER_PARTITION;
@@ -17,14 +18,14 @@ use futures::StreamExt;
 use rdf_fusion_common::quads::COL_GRAPH;
 use rdf_fusion_common::{QuadPattern, StorageError};
 use rdf_fusion_encoding::QuadStorageEncoding;
-use rdf_fusion_extensions::storage::QuadStorageSnapshot;
+use rdf_fusion_extensions::storage::{ObjectCondition, QuadStorageSnapshot};
 use rdf_fusion_logical::quad_pattern::compute_quad_pattern_schema;
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
-use vortex_rdf_core::{QuadColumn, VortexRdfStore};
+use vortex_rdf_core::{QuadColumn, TermPredicate, VortexRdfStore};
 
 /// The rows of each chunk of the graph column that the named graphs are read from.
 const GRAPH_CHUNK_ROWS: usize = 65_536;
@@ -149,6 +150,26 @@ impl QuadStorageSnapshot for VortexQuadStorageSnapshot {
             },
         )?;
         Ok(Arc::new(scan))
+    }
+
+    async fn narrow_scan(
+        &self,
+        scan: &Arc<dyn ExecutionPlan>,
+        conditions: &[ObjectCondition],
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>, StorageError> {
+        let Some(scan) = scan.downcast_ref::<VortexQuadScanExec>() else {
+            return Ok(None);
+        };
+        let conditions = scan.conditions().iter().chain(conditions);
+        let (conditions, predicates): (Vec<_>, Vec<_>) = conditions
+            .filter_map(|condition| Some((condition.clone(), term_predicate(condition)?)))
+            .unzip();
+        if predicates.is_empty() {
+            return Ok(None);
+        }
+        let predicate = TermPredicate::All(predicates);
+        let keep = self.dictionary.keep_passing(&predicate).await?;
+        Ok(Some(Arc::new(scan.narrowed(conditions, keep).await?)))
     }
 
     async fn named_graphs(

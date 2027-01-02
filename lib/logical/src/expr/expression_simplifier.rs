@@ -1,4 +1,4 @@
-use crate::expr::scalars::try_extract_scalar_term;
+use crate::expr::try_extract_scalar_term;
 use crate::expr::{expr_data_type, unwrap_encoding_changes};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, plan_datafusion_err};

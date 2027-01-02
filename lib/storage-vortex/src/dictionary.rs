@@ -16,7 +16,7 @@ use rdf_fusion_encoding::typed_family::{TypedFamilyArray, TypedFamilyEncodingRef
 use rdf_fusion_encoding::{EncodingArray, TermEncoding};
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, RwLock};
-use vortex_rdf_core::{DictReader, TermCode};
+use vortex_rdf_core::{DictReader, Keep, TermCode, TermPredicate};
 
 /// Maximum number of decoded terms held in the cross-query cache before it is cleared.
 const DECODE_CACHE_CAP: usize = 1_000_000;
@@ -94,6 +94,18 @@ impl VortexObjectIdDictionary {
             GraphNameRef::NamedNode(node) => self.encode_term(node.into()).await,
             GraphNameRef::BlankNode(node) => self.encode_term(node.into()).await,
         }
+    }
+
+    /// The keep of the terms that pass `predicate` by the dictionary's order, and of those that
+    /// only their text or value decides.
+    pub(crate) async fn keep_passing(
+        &self,
+        predicate: &TermPredicate,
+    ) -> Result<Keep, VortexStorageError> {
+        let ranges = self.reader.filter_ranges(predicate).await?;
+        Ok(Keep::ranges(
+            ranges.passed.into_iter().chain(ranges.undecided),
+        ))
     }
 
     /// Decodes `codes` in input order; each distinct code is read at most once and cached.

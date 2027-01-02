@@ -13,7 +13,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use vortex_rdf_core::{Keep, QuadColumn, VortexRdfStore};
 
-/// The metric counting the keeps of the first poll: the graph's and the dynamic filters'.
+/// The metric counting the keeps of the first poll: the graph's, the objects', and the dynamic
+/// filters'.
 const KEEPS_APPLIED: &str = "keeps_applied";
 /// The metric counting the codes of the first poll's set keeps.
 const KEEP_SET_CODES: &str = "keep_set_codes";
@@ -26,6 +27,8 @@ const WINDOW_APPLIED: &str = "window_applied";
 pub(super) struct FirstPoll {
     pub(super) view: VortexRdfStore,
     pub(super) resolved: Arc<ResolvedPattern>,
+    /// The objects that the scan was narrowed to while planning.
+    pub(super) object_keep: Option<Keep>,
     pub(super) dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     /// The most rows the scan's consumer needs.
     pub(super) fetch: Option<usize>,
@@ -104,6 +107,7 @@ impl FirstPoll {
                 .clone()
                 .map(|keep| (QuadColumn::G, keep)),
         );
+        keeps.extend(self.object_keep.map(|keep| (QuadColumn::O, keep)));
         self.metrics.record_keeps(&keeps);
 
         let wait = &self.metrics.vortex_wait;

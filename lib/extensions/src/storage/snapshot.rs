@@ -1,4 +1,5 @@
 use crate::RdfFusionContextView;
+use crate::storage::ObjectCondition;
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
@@ -39,6 +40,25 @@ pub trait QuadStorageSnapshot: Send + Sync {
         projection: Option<Vec<usize>>,
         session_state: &SessionState,
     ) -> Result<Arc<dyn ExecutionPlan>, StorageError>;
+
+    /// Narrows the `scan` of a quad pattern to the quads whose objects can meet all `conditions`.
+    /// Returns `None` to keep the scan as it is, such as one that is not a plan of this storage.
+    ///
+    /// The result has the schema of `scan`. It must emit every quad of `scan` whose object meets
+    /// the conditions, and it may emit others: the query still evaluates the filters that the
+    /// conditions come from. So if its statistics say that it has no rows, no object meets them.
+    ///
+    /// # Default
+    ///
+    /// The default implementation keeps every scan as it is. Storage layers can override this if
+    /// they find the objects that meet a condition without decoding them.
+    async fn narrow_scan(
+        &self,
+        _scan: &Arc<dyn ExecutionPlan>,
+        _conditions: &[ObjectCondition],
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>, StorageError> {
+        Ok(None)
+    }
 
     /// Returns the list of named graphs in the storage.
     ///

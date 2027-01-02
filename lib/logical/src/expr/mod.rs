@@ -1,5 +1,5 @@
 mod expression_simplifier;
-pub(crate) mod scalars;
+mod scalars;
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DFSchema, ExprSchema};
@@ -10,6 +10,7 @@ use datafusion::logical_expr::{
 pub use expression_simplifier::*;
 use rdf_fusion_common::DFResult;
 use rdf_fusion_extensions::functions::BuiltinName;
+pub use scalars::try_extract_scalar_term;
 use std::sync::Arc;
 
 /// Infers the [`DataType`] of `expr` against `schema` without computing [`Expr::qualified_name`].

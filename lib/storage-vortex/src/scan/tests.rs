@@ -2,7 +2,7 @@
 
 use super::VortexQuadScanExec;
 use crate::test_util::{
-    FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, quad_pattern,
+    FIXTURE_NQUADS, FIXTURE_STORES, Fixture, FixtureStore, generated_nquads, quad_pattern,
 };
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -14,6 +14,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, in_list, lit,
 };
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
 };
@@ -21,9 +22,11 @@ use datafusion::physical_plan::{
     ExecutionPlan, StatisticsArgs, StatisticsContext, collect, displayable,
 };
 use rdf_fusion_common::{
-    ActiveGraph, BlankNodeMatchingMode, GraphName, NamedNode, QuadPattern,
+    ActiveGraph, BlankNodeMatchingMode, GraphName, Literal, NamedNode, QuadPattern,
 };
+use rdf_fusion_extensions::storage::{ObjectComparison, ObjectCondition, QuadStorage};
 use std::num::NonZeroUsize;
+use std::str::FromStr;
 use std::sync::Arc;
 use vortex_rdf_core::IndexType;
 
@@ -881,4 +884,182 @@ async fn hash_lookup_dynamic_filter_drops_rows_inside_scan_and_honors_fetch() {
     let fetched_rows: usize = fetched_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(fetched_rows, 2);
     assert_eq!(metric(&fetched, "window_applied"), Some(0));
+}
+
+/// 3,100 quads of `ex:day`, 100 for each day of January 2008, with the subjects `s0` to `s3099`.
+fn days() -> String {
+    (0..3_100)
+        .map(|i| {
+            let day = january(i % 31 + 1);
+            format!("<http://ex/s{i}> <http://ex/day> {day} .\n")
+        })
+        .collect()
+}
+
+/// The spelling of a day of January 2008.
+fn january(day: usize) -> String {
+    format!("\"2008-01-{day:02}\"^^<http://www.w3.org/2001/XMLSchema#date>")
+}
+
+fn compare(comparison: ObjectComparison, literal: &str) -> ObjectCondition {
+    let literal = Literal::from_str(literal).expect("valid literal spelling");
+    ObjectCondition::Compare(comparison, literal)
+}
+
+/// `plan` narrowed to the objects that can meet `conditions`; `None` if it stays as it is.
+async fn narrowed(
+    fixture: &Fixture,
+    plan: &Arc<dyn ExecutionPlan>,
+    conditions: &[ObjectCondition],
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let snapshot = fixture.storage.snapshot().await.expect("snapshot");
+    snapshot
+        .narrow_scan(plan, conditions)
+        .await
+        .expect("the conditions are checked")
+}
+
+#[tokio::test]
+async fn conditions_on_the_objects_narrow_the_scan() {
+    let conditions = [
+        compare(ObjectComparison::GreaterOrEqual, &january(10)),
+        // Only the filter of the query checks this, as vortex-rdf orders strings in another way.
+        compare(ObjectComparison::Less, "\"x\""),
+        compare(ObjectComparison::Less, &january(12)),
+    ];
+    for kind in FIXTURE_STORES {
+        for (indexes, count) in [
+            // Without the index, the objects are checked on the rows read.
+            (vec![], Precision::Inexact(3_100)),
+            (vec![IndexType::SecondaryByCopy], Precision::Exact(200)),
+        ] {
+            let case = format!("{kind:?}, {indexes:?}");
+            let fixture = Fixture::from_nquads(&days(), kind, indexes).await;
+            let all = fixture
+                .scan(&default_graph("?s", "<http://ex/day>", "?o"), None)
+                .await;
+            let plan = narrowed(&fixture, &all, &conditions)
+                .await
+                .expect("the scan is narrowed");
+            assert_eq!(num_rows(&plan), count, "{case}");
+
+            let days = [Some(january(10)), Some(january(11))];
+            let mut expected = fixture.rows(all).await;
+            expected.retain(|row| days.contains(&row[1]));
+            assert_eq!(expected.len(), 200, "{case}");
+            assert_eq!(fixture.rows(Arc::clone(&plan)).await, expected, "{case}");
+
+            let line = displayable(plan.as_ref()).one_line().to_string();
+            let shown = format!("object=[>= {}, < {}]", january(10), january(12));
+            assert!(line.contains(&shown), "{case}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_narrowed_scan_takes_dynamic_filters() {
+    for kind in FIXTURE_STORES {
+        let indexes = vec![IndexType::SecondaryByCopy];
+        let fixture = Fixture::from_nquads(&days(), kind, indexes).await;
+        let all = fixture
+            .scan(&default_graph("?s", "<http://ex/day>", "?o"), None)
+            .await;
+        let conditions = [compare(ObjectComparison::Less, &january(3))];
+        let plan = narrowed(&fixture, &all, &conditions)
+            .await
+            .expect("the scan is narrowed");
+        // Of these subjects, only `s0` and `s32` have one of the first two days.
+        let subject: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let mut codes = Vec::new();
+        for name in ["s0", "s2", "s32", "s40"] {
+            codes.push(lit(
+                fixture.code(&format!("<http://ex/{name}>")).await as i64
+            ));
+        }
+        let filter = in_list(Arc::clone(&subject), codes, &false, &plan.schema())
+            .expect("an IN list");
+        let plan = pushed(&plan, vec![dynamic(vec![subject], filter)]);
+        assert_eq!(
+            fixture.rows(Arc::clone(&plan)).await,
+            [
+                vec![ex("s0"), Some(january(1))],
+                vec![ex("s32"), Some(january(2))]
+            ],
+            "{kind:?}"
+        );
+        assert_eq!(metric(&plan, "keeps_applied"), Some(2), "{kind:?}");
+
+        // Without the dynamic filter of an earlier run, the objects are still narrowed.
+        let reset = plan.reset_state().expect("the state resets");
+        assert_eq!(fixture.row_count(reset).await, 200, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_scan_without_literals_is_empty_once_narrowed_to_them() {
+    for kind in FIXTURE_STORES {
+        let indexes = vec![IndexType::SecondaryByCopy];
+        let fixture = Fixture::from_nquads(FIXTURE_NQUADS, kind, indexes).await;
+        for (predicate, literals) in [(Q, 0), (P, 1)] {
+            let all = fixture
+                .scan(&default_graph("?s", predicate, "?o"), None)
+                .await;
+            let plan = narrowed(&fixture, &all, &[ObjectCondition::IsLiteral])
+                .await
+                .expect("the scan is narrowed");
+            let case = format!("{kind:?}, {predicate}");
+            assert_eq!(num_rows(&plan), Precision::Exact(literals), "{case}");
+            assert_eq!(fixture.row_count(plan).await, literals, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn objects_that_vortex_rdf_cannot_decide_stay_in_the_scan() {
+    let date = "<http://www.w3.org/2001/XMLSchema#date>";
+    let objects = [
+        // A day later, a day earlier, and days that the missing timezone leaves open.
+        (format!("\"2008-01-02\"^^{date}"), false),
+        (format!("\"2007-12-31\"^^{date}"), true),
+        (format!("\"2008-01-01Z\"^^{date}"), true),
+        (format!("\"2007-12-31Z\"^^{date}"), true),
+        (A.to_owned(), false),
+    ];
+    let nquads = objects
+        .iter()
+        .map(|(object, _)| format!("{A} <http://ex/day> {object} .\n"))
+        .collect::<String>();
+    let conditions = [compare(ObjectComparison::Less, &january(1))];
+    for kind in FIXTURE_STORES {
+        let indexes = vec![IndexType::SecondaryByCopy];
+        let fixture = Fixture::from_nquads(&nquads, kind, indexes).await;
+        let all = fixture
+            .scan(&default_graph("?s", "<http://ex/day>", "?o"), Some(vec![1]))
+            .await;
+        let plan = narrowed(&fixture, &all, &conditions)
+            .await
+            .expect("the scan is narrowed");
+        let mut expected = objects
+            .iter()
+            .filter(|(_, stays)| *stays)
+            .map(|(object, _)| vec![Some(object.clone())])
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(fixture.rows(plan).await, expected, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn scans_stay_as_they_are_without_a_condition_to_check() {
+    let fixture = Fixture::new(FixtureStore::Resident).await;
+    let all = fixture.scan(&default_graph("?s", P, "?o"), None).await;
+    // vortex-rdf does not order strings like SPARQL does.
+    let string = [compare(ObjectComparison::Less, "\"x\"")];
+    for conditions in [&string[..], &[]] {
+        assert!(narrowed(&fixture, &all, conditions).await.is_none());
+    }
+    // Not a scan of this storage.
+    let other: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(all.schema()));
+    let conditions = [ObjectCondition::IsLiteral];
+    assert!(narrowed(&fixture, &other, &conditions).await.is_none());
 }

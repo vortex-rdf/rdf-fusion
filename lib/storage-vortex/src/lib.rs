@@ -27,6 +27,11 @@
 //! A scan ([`VortexQuadScanExec`]) pushes the following into vortex-rdf:
 //! - the constants of the pattern, and the active graphs, as matches (index-served when the store
 //!   has the index);
+//! - the comparisons of its object with literals in the filters of the query, as a keep on the
+//!   objects. The dictionary of a store is ordered by the types and values of its terms, so the
+//!   terms that can pass are ranges of codes, which vortex-rdf finds without decoding the others.
+//!   As it finds them while planning, the order of the joins depends on the number of rows left.
+//!   The filter still checks each of these rows;
 //! - the dynamic filters of hash joins, as keeps on the join columns (sets, or ranges), at the
 //!   first poll; vortex-rdf drops a keep that holds all codes of its column, and serves a keep on
 //!   an index-served view through the index (a search of its run, or the kept subjects located in
@@ -45,6 +50,7 @@
 mod dictionary;
 mod dynamic_filters;
 mod error;
+mod object_conditions;
 mod pattern;
 mod scan;
 mod snapshot;
