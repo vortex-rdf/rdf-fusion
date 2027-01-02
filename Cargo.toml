@@ -43,6 +43,7 @@ clap = "4.6"
 clap_complete = "4.6"
 clap_mangen = "0.3"
 console-subscriber = "0.5"
+crc32fast = "1.5"
 csv = "1.4"
 futures = "0.3"
 indexmap = "2.14"
@@ -52,6 +53,7 @@ md-5 = "0.11"
 object_store = "0.14"
 rand = "0.10"
 regex = "1.13"
+roaring = "0.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.11"
@@ -63,6 +65,7 @@ time = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 url = "2.5"
 uuid = "1.29"
+z85 = "3.0"
 quick_cache = "0.7"
 redb = "5.0"
 lz4_flex = { version = "0.14", default-features = false, features = [
@@ -80,6 +83,7 @@ vortex-buffer = "0.97"
 
 # DataFusion and Related Dependencies (we try to keep them in-sync with DataFusion)
 foldhash = "0.2"
+arrow-schema = "60.2"
 arrow-string = "60.2"
 datafusion = "56.0"
 datafusion-common = "56.0"
@@ -211,6 +215,21 @@ debug = false
 debug-assertions = false
 strip = "debuginfo"
 incremental = false
+
+# Optimized build for the tests of the benchmarks (`just bench test`), which run queries on larger
+# datasets. Debug assertions stay enabled for our own crates.
+#
+# `incremental` speeds up local rebuilds. The CI disables it via `CARGO_INCREMENTAL=0`, as its cache
+# only contains the dependencies.
+[profile.test-optimized]
+inherits = "release-nonlto"
+debug = "line-tables-only"
+debug-assertions = true
+incremental = true
+
+[profile.test-optimized.package."*"]
+debug = false
+debug-assertions = false
 
 # release inherited profile keeping debug information and symbols
 # for mem/cpu profiling

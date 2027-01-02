@@ -9,7 +9,8 @@ use rdf_fusion_common::StorageError;
 use rdf_fusion_encoding::QuadStorageEncoding;
 use rdf_fusion_encoding::object_id::{ObjectIdDictionary, ObjectIdEncoding};
 use rdf_fusion_extensions::storage::{
-    QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
+    OptimizeMode, QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
+    RdfStorageProperties,
 };
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -92,12 +93,8 @@ impl VortexQuadStorage {
 
 #[async_trait]
 impl QuadStorage for VortexQuadStorage {
-    fn encoding(&self) -> QuadStorageEncoding {
-        self.snapshot.encoding().clone()
-    }
-
-    fn object_id_mapping(&self) -> Option<Arc<dyn ObjectIdDictionary>> {
-        Some(Arc::clone(self.dictionary()) as Arc<dyn ObjectIdDictionary>)
+    fn properties(&self) -> RdfStorageProperties {
+        RdfStorageProperties::new(self.snapshot.encoding().clone()).with_read_only(true)
     }
 
     async fn snapshot(&self) -> Result<Arc<dyn QuadStorageSnapshot>, StorageError> {
@@ -111,7 +108,11 @@ impl QuadStorage for VortexQuadStorage {
         Err(VortexStorageError::ReadOnly.into())
     }
 
-    async fn optimize(&self, _state: &SessionState) -> Result<(), StorageError> {
+    async fn optimize(
+        &self,
+        _state: &SessionState,
+        _mode: OptimizeMode,
+    ) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -219,12 +220,13 @@ mod tests {
         let storage = VortexQuadStorage::from_store(fixture().await.store.clone())
             .await
             .expect("storage opens");
+        let properties = storage.properties();
         assert!(matches!(
-            storage.encoding(),
+            properties.encoding(),
             QuadStorageEncoding::ObjectId(e)
                 if e.object_id_data_type() == ObjectIdDataType::Int64
         ));
-        assert!(storage.object_id_mapping().is_some());
+        assert!(properties.is_read_only());
         let first = storage.snapshot().await.expect("snapshot");
         let second = storage.snapshot().await.expect("snapshot");
         assert!(Arc::ptr_eq(&first, &second));

@@ -2,9 +2,9 @@ use crate::planner::RdfFusionPlanner;
 use crate::results::QueryResults;
 use crate::sparql::QueryEvaluationError;
 use crate::sparql::{
-    QueryExplanation, QueryOptions, RdfFusionQuery, RdfFusionUpdate, UpdateOptions,
-    create_optimizer_rules, create_pyhsical_optimizer_rules, evaluate_query,
-    evaluate_update,
+    QueryExplanation, QueryOptions, RdfFusionQuery, RdfFusionUpdate, UpdateExplanation,
+    UpdateOptions, create_optimizer_rules, create_physical_optimizer_rules,
+    evaluate_query, evaluate_update, explain_update,
 };
 use datafusion::dataframe::DataFrame;
 use datafusion::error::DataFusionError;
@@ -12,6 +12,9 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::functions_aggregate::first_last::FirstValue;
 use datafusion::logical_expr::AggregateUDF;
+use datafusion::logical_expr::registry::{
+    ExtensionTypeRegistry, MemoryExtensionTypeRegistry,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use rdf_fusion_common::config::{RdfFusionOptions, RdfFusionSessionConfigExt};
 use rdf_fusion_common::{DFResult, NamedOrBlankNodeRef};
@@ -19,7 +22,7 @@ use rdf_fusion_common::{GraphName, GraphNameRef, NamedNodeRef, QuadRef, TermRef}
 use rdf_fusion_encoding::plain_term::PLAIN_TERM_ENCODING;
 use rdf_fusion_encoding::string::STRING_ENCODING;
 use rdf_fusion_encoding::typed_family::TypedFamilyEncodingRef;
-use rdf_fusion_encoding::{EncodingName, RdfFusionEncodings};
+use rdf_fusion_encoding::{EncodingName, RdfFusionEncodings, rdf_term_extension_types};
 use rdf_fusion_extensions::RdfFusionContextView;
 use rdf_fusion_extensions::functions::{
     RdfFusionFunctionRegistry, RdfFusionFunctionRegistryRef,
@@ -58,7 +61,9 @@ impl RdfFusionContext {
         storage: Arc<dyn QuadStorage>,
         typed_family_encoding: TypedFamilyEncodingRef,
     ) -> Self {
-        let object_id_encoding = storage.encoding().object_id_encoding().cloned();
+        let storage_properties = storage.properties();
+        let object_id_encoding =
+            storage_properties.encoding().object_id_encoding().cloned();
         let encodings = RdfFusionEncodings::new(
             Arc::clone(&PLAIN_TERM_ENCODING),
             typed_family_encoding,
@@ -72,7 +77,7 @@ impl RdfFusionContext {
         let context_view = RdfFusionContextView::new(
             Arc::clone(&registry),
             encodings.clone(),
-            storage.encoding(),
+            storage_properties.encoding().clone(),
         );
 
         let optimization_level = config
@@ -82,9 +87,18 @@ impl RdfFusionContext {
         let optimizer_rules =
             create_optimizer_rules(context_view.clone(), optimization_level);
         let physical_optimizer_rules =
-            create_pyhsical_optimizer_rules(optimization_level);
+            create_physical_optimizer_rules(optimization_level);
+
+        // Register the extension types of the RDF term encodings. This validates their storage
+        // types and customizes how RDF terms are pretty-printed.
+        let extension_types =
+            MemoryExtensionTypeRegistry::new_with_canonical_extension_types();
+        extension_types
+            .extend(&rdf_term_extension_types(&encodings))
+            .expect("MemoryExtensionTypeRegistry is not read-only.");
 
         let state = SessionStateBuilder::new()
+            .with_extension_type_registry(Arc::new(extension_types))
             .with_query_planner(Arc::new(RdfFusionPlanner::new(
                 context_view,
                 Arc::clone(&storage),
@@ -113,7 +127,7 @@ impl RdfFusionContext {
         RdfFusionContextView::new(
             Arc::clone(&self.functions),
             self.encodings.clone(),
-            self.storage.encoding(),
+            self.storage.properties().encoding().clone(),
         )
     }
 
@@ -235,8 +249,17 @@ impl RdfFusionContext {
         &self,
         update: &RdfFusionUpdate,
         options: UpdateOptions,
-    ) -> Result<(), QueryEvaluationError> {
+    ) -> Result<UpdateExplanation, QueryEvaluationError> {
         Box::pin(evaluate_update(self, update, options)).await
+    }
+
+    /// Explains a SPARQL [`RdfFusionUpdate`] over the instance without executing it.
+    pub async fn explain_update(
+        &self,
+        update: &RdfFusionUpdate,
+        options: UpdateOptions,
+    ) -> Result<UpdateExplanation, QueryEvaluationError> {
+        Box::pin(explain_update(self, update, options)).await
     }
 }
 
@@ -253,5 +276,51 @@ fn graph_name_to_active_graph(graph_name: Option<GraphNameRef<'_>>) -> ActiveGra
             ActiveGraph::Union(vec![GraphName::BlankNode(bnode.into_owned())])
         }
         GraphNameRef::DefaultGraph => ActiveGraph::DefaultGraph,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::catalog::Session;
+    use rdf_fusion_encoding::{ObjectIdExtensionType, TermEncoding};
+    use rdf_fusion_storage::memory::MemoryQuadStorage;
+
+    #[test]
+    fn test_session_registers_rdf_term_extension_types() {
+        let storage: Arc<dyn QuadStorage> = Arc::new(MemoryQuadStorage::new());
+        let ctx = RdfFusionContext::new(
+            SessionConfig::new(),
+            Arc::new(RuntimeEnv::default()),
+            storage,
+            Arc::new(rdf_fusion_encoding::typed_family::TypedFamilyEncoding::default()),
+        );
+        let state = ctx.session_context().state();
+        let registry = state.extension_type_registry();
+
+        let fields = [
+            Field::new("oid", DataType::Int64, true)
+                .with_extension_type(ObjectIdExtensionType),
+            ctx.encodings().plain_term().field("pt", true),
+            ctx.encodings().typed_family().field("tf", true),
+            ctx.encodings()
+                .try_with_extension_type(
+                    Field::new("str_view", DataType::Utf8View, true),
+                    EncodingName::String,
+                )
+                .unwrap(),
+        ];
+
+        for field in &fields {
+            assert!(
+                registry
+                    .create_extension_type_for_field(field)
+                    .unwrap()
+                    .is_some(),
+                "Expected registered extension type for field '{}'",
+                field.name()
+            );
+        }
     }
 }

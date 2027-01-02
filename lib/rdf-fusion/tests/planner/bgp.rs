@@ -101,7 +101,7 @@ async fn test_bgp_planner_complex_filter() {
     assert_plan_snapshot!(physical, @"
     ProjectionExec: expr=[city@0 as city, name@3 as name]
       DecodeObjectIdsExec: projections=[decode(city) as city, pop, code, decode(name) as name]
-        FilterExec: EBV(EQ(ENC_TF(STR(code@2)), 3:{value:75001,language:})) AND EBV(GT(ENC_TF(pop@1), 5:4:1000000))
+        FilterExec: EBV(GT(ENC_TF(pop@1), 5:4:1000000)) AND EBV(EQ(ENC_TF(STR(code@2)), 3:{value:75001,language:}))
           DecodeObjectIdsExec: projections=[city, decode(pop) as pop, decode(code) as code, name]
             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@2, name@4]
               HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, pop@1, code@3]
@@ -136,7 +136,7 @@ async fn test_bgp_planner_filter_on_join_column_bsbm_explore_5() {
       QuadPattern: triple_pattern=[?city <http://schema.org/name> ?name]
     ");
     assert_plan_snapshot!(physical, @"
-    FilterExec: EBV(EQ(ENC_TF(STR(name@2)), 3:{value:Paris,language:})) AND EBV(EQ(ENC_TF(STR(type@1)), 3:{value:http://schema.org/City,language:})) AND EBV(EQ(ENC_TF(STR(city@0)), 3:{value:http://www.wikidata.org/entity/Q90,language:})), projection=[city@0, name@2]
+    FilterExec: EBV(EQ(ENC_TF(STR(city@0)), 3:{value:http://www.wikidata.org/entity/Q90,language:})) AND EBV(EQ(ENC_TF(STR(name@2)), 3:{value:Paris,language:})) AND EBV(EQ(ENC_TF(STR(type@1)), 3:{value:http://schema.org/City,language:})), projection=[city@0, name@2]
       DecodeObjectIdsExec: projections=[decode(city) as city, decode(type) as type, decode(name) as name]
         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(city@0, city@0)], projection=[city@0, type@1, name@3]
           ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?city <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?type], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as city, object@3 as type], file_type=parquet
@@ -505,4 +505,155 @@ async fn test_bgp_planner_three_disconnected_components_prefers_filter_pair() {
           ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?b <http://example.org/pB> ?vb], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[subject@1 as b, object@3 as vb], file_type=parquet
     ");
     ctx.assert_solution_count(query, 2).await;
+}
+
+/// Bootstraps a multi-partition DeltaQuads `ObjectId` store with compacted base data and an
+/// uncompacted log insert so scans merge the quad table with the Delta log via
+/// `SortedDistinctExec -> SortPreservingMergeExec`.
+async fn setup_delta_store_with_uncompacted_log() -> StoreTestContext {
+    let ctx = StoreTestContext::new_with_config(Some(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+    ))
+    .await;
+    ctx.load_ttl_str(
+        r#"
+        @prefix ex: <http://example.org/> .
+        ex:s2 ex:name "Charlie" .
+        ex:s3 ex:name "Alice" .
+        "#,
+    )
+    .await
+    .optimize()
+    .await;
+    ctx.store
+        .update(
+            r#"INSERT DATA { <http://example.org/s1> <http://example.org/name> "Bob" }"#,
+        )
+        .await
+        .unwrap();
+    ctx
+}
+
+async fn query_rows(
+    ctx: &StoreTestContext,
+    query: &str,
+    vars: &[&str],
+) -> Vec<Vec<String>> {
+    ctx.query_solutions(query)
+        .await
+        .into_iter()
+        .map(|sol| {
+            vars.iter()
+                .map(|v| sol.get(*v).unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// Regression test: `ORDER BY` on a decoded column over a DeltaQuads `ObjectId` store with
+/// uncompacted log inserts must keep `SortExec` above `DecodeObjectIdsExec` rather than pushing
+/// it across the decode boundary.
+#[tokio::test]
+async fn test_order_by_decoded_column_with_delta_log_inserts() {
+    let ctx = setup_delta_store_with_uncompacted_log().await;
+    let query =
+        "SELECT ?name WHERE { ?s <http://example.org/name> ?name } ORDER BY ?name";
+
+    let (_, physical) = ctx.get_query_plans(query).await;
+    assert_plan_snapshot!(physical, @"
+    SortPreservingMergeExec: [AS_SORTABLE_BYTES(ENC_TF(name@0)) ASC]
+      SortExec: expr=[AS_SORTABLE_BYTES(ENC_TF(name@0)) ASC], preserve_partitioning=[true]
+        ProjectionExec: expr=[name@1 as name]
+          DecodeObjectIdsExec: projections=[s, decode(name) as name]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              ProjectionExec: expr=[subject@1 as s, object@3 as name]
+                SortedDistinctExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                  SortPreservingMergeExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                    UnionExec
+                      SortExec: expr=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                        ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[graph, subject, predicate, object], file_type=parquet, sort_order_for_reorder=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                      SortExec: expr=[graph@0 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                        FilterExec: graph@0 IS NULL AND predicate@2 = 2
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
+
+    assert_eq!(
+        query_rows(&ctx, query, &["name"]).await,
+        vec![vec!["\"Alice\""], vec!["\"Bob\""], vec!["\"Charlie\""]]
+    );
+}
+
+/// Regression test: top-level `ORDER BY` without `LIMIT` while decoding a non-sort column (`?s`)
+/// above `SortExec` must preserve the sort order through `DecodeObjectIdsExec`.
+#[tokio::test]
+async fn test_order_by_preserves_order_across_top_level_decode() {
+    let ctx = setup_delta_store_with_uncompacted_log().await;
+    let query =
+        "SELECT ?s ?name WHERE { ?s <http://example.org/name> ?name } ORDER BY ?name";
+
+    let (_, physical) = ctx.get_query_plans(query).await;
+    assert_plan_snapshot!(physical, @"
+    DecodeObjectIdsExec: projections=[decode(s) as s, name]
+      SortPreservingMergeExec: [AS_SORTABLE_BYTES(ENC_TF(name@1)) ASC]
+        SortExec: expr=[AS_SORTABLE_BYTES(ENC_TF(name@1)) ASC], preserve_partitioning=[true]
+          DecodeObjectIdsExec: projections=[s, decode(name) as name]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              ProjectionExec: expr=[subject@1 as s, object@3 as name]
+                SortedDistinctExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                  SortPreservingMergeExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                    UnionExec
+                      SortExec: expr=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                        ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[graph, subject, predicate, object], file_type=parquet, sort_order_for_reorder=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                      SortExec: expr=[graph@0 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                        FilterExec: graph@0 IS NULL AND predicate@2 = 2
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
+
+    assert_eq!(
+        query_rows(&ctx, query, &["s", "name"]).await,
+        vec![
+            vec!["<http://example.org/s3>", "\"Alice\""],
+            vec!["<http://example.org/s1>", "\"Bob\""],
+            vec!["<http://example.org/s2>", "\"Charlie\""],
+        ]
+    );
+}
+
+/// Regression test: a nested subquery `ORDER BY ?name LIMIT 2` under an outer `ORDER BY ?s`
+/// (decoded between the two sorts) must not push the outer `SortExec` below `DecodeObjectIdsExec`.
+#[tokio::test]
+async fn test_nested_subquery_order_by_with_outer_order_by_decoded_column() {
+    let ctx = setup_delta_store_with_uncompacted_log().await;
+    let query = "SELECT ?s ?name WHERE {
+        { SELECT ?s ?name WHERE { ?s <http://example.org/name> ?name } ORDER BY ?name LIMIT 2 }
+    } ORDER BY ?s";
+
+    let (_, physical) = ctx.get_query_plans(query).await;
+    assert_plan_snapshot!(physical, @"
+    SortPreservingMergeExec: [AS_SORTABLE_BYTES(ENC_TF(s@0)) ASC]
+      SortExec: expr=[AS_SORTABLE_BYTES(ENC_TF(s@0)) ASC], preserve_partitioning=[true]
+        DecodeObjectIdsExec: projections=[decode(s) as s, name]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+            SortPreservingMergeExec: [AS_SORTABLE_BYTES(ENC_TF(name@1)) ASC], fetch=2
+              SortExec: TopK(fetch=2), expr=[AS_SORTABLE_BYTES(ENC_TF(name@1)) ASC], preserve_partitioning=[true]
+                DecodeObjectIdsExec: projections=[s, decode(name) as name]
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    ProjectionExec: expr=[subject@1 as s, object@3 as name]
+                      SortedDistinctExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                        SortPreservingMergeExec: [graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                          UnionExec
+                            SortExec: expr=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                              ParquetQuadScanExec: active_graph=Default Graph, triple_pattern=[?s <http://example.org/name> ?name], blank_node_mode=Variable, file_groups={1 group: [[quad-tables/GPOS/<file>.parquet]]}, projection=[graph, subject, predicate, object], file_type=parquet, sort_order_for_reorder=[graph@0 ASC, predicate@2 ASC, object@3 ASC, subject@1 ASC]
+                            SortExec: expr=[graph@0 ASC, object@3 ASC, subject@1 ASC], preserve_partitioning=[false]
+                              FilterExec: graph@0 IS NULL AND predicate@2 = 2
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
+
+    assert_eq!(
+        query_rows(&ctx, query, &["s", "name"]).await,
+        vec![
+            vec!["<http://example.org/s1>", "\"Bob\""],
+            vec!["<http://example.org/s3>", "\"Alice\""],
+        ]
+    );
 }

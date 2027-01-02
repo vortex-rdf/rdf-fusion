@@ -8,11 +8,13 @@ mod options;
 mod update;
 
 pub use error::*;
-pub use evaluate_query::{evaluate_query, evaluate_query_with_snapshot};
-pub use explanation::QueryExplanation;
-pub use optimizer::{create_optimizer_rules, create_pyhsical_optimizer_rules};
+pub use evaluate_query::{
+    evaluate_query, evaluate_query_with_snapshot, plan_query_with_snapshot,
+};
+pub use explanation::{QueryExplanation, UpdateExplanation, UpdateOperationExplanation};
+pub use optimizer::{create_optimizer_rules, create_physical_optimizer_rules};
 pub use options::*;
 pub use rdf_fusion_common::sparql::{
-    QueryDataset, QueryVariant, RdfFusionQuery, RdfFusionUpdate, UpdateOperation,
+    QueryDataset, QueryOutputType, RdfFusionQuery, RdfFusionUpdate, UpdateOperation,
 };
-pub use update::evaluate_update;
+pub use update::{evaluate_update, explain_update};

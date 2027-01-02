@@ -41,12 +41,14 @@ pub struct StorageConfigArgs {
     pub location: String,
     /// The encoding to use for the storage.
     ///
+    /// For new stores, defaults to `object-id` for `delta-quads` and `string` for `parquet`.
+    /// For existing stores, the encoding is detected automatically if omitted; if provided, it
+    /// must match the store's encoding.
+    ///
     /// Supported encodings:
     /// - *plain-term*: Use the plain term encoding.
     /// - *string*: Use the string encoding.
-    /// - *object-id*: Use the object id encoding (only the `delta-quads` and `vortex` storages).
-    ///
-    /// The default depends on the storage type: `object-id` for `vortex` and `string` otherwise.
+    /// - *object-id*: Use the object ID encoding (only supported for `delta-quads` and `vortex`).
     #[arg(long)]
     pub encoding: Option<String>,
     /// Loads the vortex store whole into memory (only for the `vortex` storage). Without it,
@@ -56,17 +58,6 @@ pub struct StorageConfigArgs {
     /// 65536 by default) sets the fewest rows that a vortex scan partition holds.
     #[arg(long)]
     pub vortex_in_memory: bool,
-}
-
-impl StorageConfigArgs {
-    /// The configured encoding, or the default of the storage type.
-    pub fn encoding_or_default(&self) -> &str {
-        match (&self.encoding, &self.storage_type) {
-            (Some(encoding), _) => encoding,
-            (None, QuadStorageType::Vortex) => "object-id",
-            (None, _) => "string",
-        }
-    }
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]
@@ -81,9 +72,18 @@ pub enum QuadStorageType {
     Vortex,
 }
 
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+pub enum OptimizeModeArg {
+    /// Automatically chooses an appropriate optimization strategy.
+    #[default]
+    Auto,
+    /// Forces a full optimization of the database.
+    Full,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// Start RDF Fusion HTTP server (read-only for the vortex storage)
+    /// Start RDF Fusion HTTP server
     Serve {
         /// Host and port to listen to
         #[arg(short, long, default_value = "0.0.0.0:7878", value_hint = ValueHint::Hostname)]
@@ -91,6 +91,9 @@ pub enum Command {
         /// Allows cross-origin requests
         #[arg(long)]
         cors: bool,
+        /// Serve the store in read-only mode, disabling update and data upload endpoints
+        #[arg(long)]
+        read_only: bool,
         /// If the SPARQL queries should look for triples in all the dataset graphs by default
         /// (i.e., without `GRAPH` operations).
         ///
@@ -110,6 +113,18 @@ pub enum Command {
         #[arg(long, requires = "explain")]
         analyze: bool,
     },
+    /// Execute a SPARQL update against the database
+    Update {
+        /// The SPARQL update string to execute
+        update: String,
+        /// Print the update execution plan.
+        #[arg(long)]
+        explain: bool,
+        /// If provided, the update is executed and the plan includes execution metrics.
+        /// Only works in combination with --explain.
+        #[arg(long, requires = "explain")]
+        analyze: bool,
+    },
     /// Load RDF files into a Parquet or Delta Lake storage.
     Load {
         /// The input RDF file to load.
@@ -117,7 +132,11 @@ pub enum Command {
         inputs: Vec<String>,
     },
     /// Optimizes the database.
-    Optimize,
+    Optimize {
+        /// The optimization mode to use.
+        #[arg(long, value_enum, default_value_t = OptimizeModeArg::Auto)]
+        mode: OptimizeModeArg,
+    },
     /// Export the database to an RDF data dump.
     Dump {
         /// The location where the dump should be written.

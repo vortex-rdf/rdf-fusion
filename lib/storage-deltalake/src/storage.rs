@@ -24,7 +24,8 @@ use rdf_fusion_encoding::plain_term::PLAIN_TERM_ENCODING;
 use rdf_fusion_encoding::string::STRING_ENCODING;
 use rdf_fusion_encoding::{QuadStorageEncoding, QuadStorageEncodingName, TermEncoding};
 use rdf_fusion_extensions::storage::{
-    QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
+    OptimizeMode, QuadStorage, QuadStorageSnapshot, QuadStorageTransaction,
+    RdfStorageProperties,
 };
 use rdf_fusion_storage::block_cache::BlockCache;
 use rdf_fusion_storage::quad_tables::QuadTableName;
@@ -143,9 +144,9 @@ impl DeltaQuadsStorage {
                 storage_encoding.clone(),
                 quad_table_log_store,
                 quad_table,
+                &options.storage.delta,
             )
-            .await
-            .unwrap();
+            .await?;
             quad_tables.push(Arc::new(new_quad_table));
         }
 
@@ -189,6 +190,15 @@ impl DeltaQuadsStorage {
         base_log_store: LogStoreRef,
         cache: Option<Arc<BlockCache>>,
     ) -> Result<Self, DeltaQuadsStorageError> {
+        Self::try_load_inner(state, base_log_store, cache, None).await
+    }
+
+    pub(crate) async fn try_load_inner(
+        state: &SessionState,
+        base_log_store: LogStoreRef,
+        cache: Option<Arc<BlockCache>>,
+        expected_encoding: Option<QuadStorageEncodingName>,
+    ) -> Result<Self, DeltaQuadsStorageError> {
         let options = state.config().rdf_fusion_options_or_default();
         let log_storage_config = base_log_store.config().options().clone();
         let base_url = base_log_store.config().location().clone();
@@ -210,12 +220,31 @@ impl DeltaQuadsStorage {
         })?;
         let data_type = graph_column.1.data_type();
 
-        let (storage_encoding, object_id_mapping) =
-            if data_type == PLAIN_TERM_ENCODING.data_type() {
-                (QuadStorageEncoding::PlainTerm, None)
-            } else if data_type == STRING_ENCODING.data_type() {
-                (QuadStorageEncoding::String, None)
-            } else if data_type == &DataType::Int64 {
+        let detected_encoding = if data_type == PLAIN_TERM_ENCODING.data_type() {
+            QuadStorageEncodingName::PlainTerm
+        } else if data_type == STRING_ENCODING.data_type() {
+            QuadStorageEncodingName::String
+        } else if data_type == &DataType::Int64 {
+            QuadStorageEncodingName::ObjectId
+        } else {
+            return Err(DeltaQuadsStorageError::Other(format!(
+                "Loading for data type {data_type} not supported."
+            )));
+        };
+
+        if let Some(expected_encoding) = expected_encoding
+            && detected_encoding != expected_encoding
+        {
+            return Err(DeltaQuadsStorageError::InvalidArguments(format!(
+                "Storage at '{base_url}' uses '{detected_encoding}' encoding, but \
+                 '{expected_encoding}' was requested."
+            )));
+        }
+
+        let (storage_encoding, object_id_mapping) = match detected_encoding {
+            QuadStorageEncodingName::PlainTerm => (QuadStorageEncoding::PlainTerm, None),
+            QuadStorageEncodingName::String => (QuadStorageEncoding::String, None),
+            QuadStorageEncodingName::ObjectId => {
                 let mapping_url = base_url.join("dictionary/").unwrap();
                 let mapping_log_store = logstore_with(
                     base_log_store.root_object_store(),
@@ -235,11 +264,8 @@ impl DeltaQuadsStorage {
                     QuadStorageEncoding::ObjectId(Arc::new(encoding)),
                     Some(mapping),
                 )
-            } else {
-                return Err(DeltaQuadsStorageError::Other(format!(
-                    "Loading for data type {data_type} not supported."
-                )));
-            };
+            }
+        };
 
         let mut quad_tables = Vec::new();
         let object_store = base_log_store.root_object_store();
@@ -359,14 +385,8 @@ impl DeltaQuadsStorage {
 
 #[async_trait]
 impl QuadStorage for DeltaQuadsStorage {
-    fn encoding(&self) -> QuadStorageEncoding {
-        self.storage_encoding.clone()
-    }
-
-    fn object_id_mapping(&self) -> Option<Arc<dyn ObjectIdDictionary>> {
-        self.storage_encoding
-            .object_id_encoding()
-            .map(|enc| Arc::clone(enc.mapping()))
+    fn properties(&self) -> RdfStorageProperties {
+        RdfStorageProperties::new(self.storage_encoding.clone())
     }
 
     async fn snapshot(&self) -> Result<Arc<dyn QuadStorageSnapshot>, StorageError> {
@@ -388,7 +408,11 @@ impl QuadStorage for DeltaQuadsStorage {
         )))
     }
 
-    async fn optimize(&self, state: &SessionState) -> Result<(), StorageError> {
+    async fn optimize(
+        &self,
+        state: &SessionState,
+        mode: OptimizeMode,
+    ) -> Result<(), StorageError> {
         if self.quad_tables.is_empty() {
             info!("Database has no quad tables.");
             return Ok(());
@@ -422,60 +446,64 @@ impl QuadStorage for DeltaQuadsStorage {
                 "All quad tables are up-to-date (version {}).",
                 current_log_version
             );
-            return Ok(());
-        }
-
-        let version_range = DeltaStorageLogVersionRange::new_unchecked(
-            current_quad_table_version,
-            current_log_version,
-        );
-        let changeset = self.log.compute_changeset(state, version_range).await?;
-
-        info!(
-            "Updating quad tables from version {} to version {}",
-            current_quad_table_version, current_log_version
-        );
-
-        for (quad_table, snapshot) in self.quad_tables.iter().zip(snapshots.iter()) {
-            if snapshot.log_transaction_version() == current_log_version {
-                info!(
-                    "Skipping updating quad table {} with matching version ({}).",
-                    snapshot.components(),
-                    snapshot.log_transaction_version()
-                );
-                continue;
-            }
-
-            info!(
-                "Updating quad table {} ...",
-                quad_table.components().to_string()
-            );
-            Box::pin(quad_table.update(state, Arc::clone(&changeset)))
-                .await
-                .map_err(|e| StorageError::Other(Box::new(e)))?;
-            info!(
-                "Quad table {} updated.",
-                quad_table.components().to_string()
-            );
-        }
-
-        // Decide compaction mode once across all quad tables so either all run Major or all run
-        // Minor.
-        let mut needs_major = false;
-        for quad_table in &self.quad_tables {
-            if quad_table
-                .needs_major_compaction()
-                .await
-                .map_err(|e| StorageError::Other(Box::new(e)))?
-            {
-                needs_major = true;
-                break;
-            }
-        }
-        let compaction_mode = if needs_major {
-            CompactionMode::Major
         } else {
-            CompactionMode::Minor
+            let version_range = DeltaStorageLogVersionRange::new_unchecked(
+                current_quad_table_version,
+                current_log_version,
+            );
+            let changeset = self.log.compute_changeset(state, version_range).await?;
+
+            info!(
+                "Updating quad tables from version {} to version {}",
+                current_quad_table_version, current_log_version
+            );
+
+            for (quad_table, snapshot) in self.quad_tables.iter().zip(snapshots.iter()) {
+                if snapshot.log_transaction_version() == current_log_version {
+                    info!(
+                        "Skipping updating quad table {} with matching version ({}).",
+                        snapshot.components(),
+                        snapshot.log_transaction_version()
+                    );
+                    continue;
+                }
+
+                info!(
+                    "Updating quad table {} ...",
+                    quad_table.components().to_string()
+                );
+                Box::pin(quad_table.update(state, Arc::clone(&changeset)))
+                    .await
+                    .map_err(|e| StorageError::Other(Box::new(e)))?;
+                info!(
+                    "Quad table {} updated.",
+                    quad_table.components().to_string()
+                );
+            }
+        }
+
+        let compaction_mode = match mode {
+            OptimizeMode::Full => CompactionMode::Full,
+            OptimizeMode::Auto => {
+                // Decide compaction mode once across all quad tables so either all run Major or
+                // all run Minor.
+                let mut needs_major = false;
+                for quad_table in &self.quad_tables {
+                    if quad_table
+                        .needs_major_compaction()
+                        .await
+                        .map_err(|e| StorageError::Other(Box::new(e)))?
+                    {
+                        needs_major = true;
+                        break;
+                    }
+                }
+                if needs_major {
+                    CompactionMode::Major
+                } else {
+                    CompactionMode::Minor
+                }
+            }
         };
 
         for quad_table in &self.quad_tables {
