@@ -84,13 +84,21 @@ impl ChunkSender {
     /// Does nothing if there are none, so it can be called after every serialized item.
     /// Fails if the client has gone away, which ends the producer early.
     pub async fn maybe_flush(&self) -> anyhow::Result<()> {
-        if let Some(chunk) = self.buffer.take_bytes() {
-            self.tx
-                .send(Ok(chunk))
-                .await
-                .map_err(|_| anyhow!("The client has disconnected"))?;
-            self.started.store(true, Ordering::Relaxed);
+        match self.buffer.take_bytes() {
+            Some(chunk) => self.send(chunk).await,
+            None => Ok(()),
         }
+    }
+
+    /// Sends `chunk` without copying it, ahead of all bytes that have not been flushed.
+    ///
+    /// Fails if the client has gone away, which ends the producer early.
+    pub async fn send(&self, chunk: Bytes) -> anyhow::Result<()> {
+        self.tx
+            .send(Ok(chunk))
+            .await
+            .map_err(|_| anyhow!("The client has disconnected"))?;
+        self.started.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -239,6 +247,23 @@ mod tests {
         .await;
 
         assert!(internal_message(result).contains("panic"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_response_error_after_sent_chunk_is_appended() {
+        let response = stream_response("text/plain", |sender| async move {
+            sender.send(Bytes::from_static(b"a")).await?;
+            sender.buffer().write_all(b"b")?;
+            bail!("boom")
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_frames(response).await,
+            ["a", "b", "\n\nboom", "<error: boom>"]
+        );
     }
 
     #[tokio::test]
