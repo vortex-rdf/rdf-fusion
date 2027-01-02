@@ -36,6 +36,11 @@
 //!   check on the batches;
 //! - partitioning: contiguous pieces of the view, in the view's order.
 //!
+//! A hash join passes the values of its build side as a set up to
+//! `datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values` (150 by default), and as
+//! a range above. A scan reads only the rows of a set, but everything in a range, so a higher
+//! limit pays off for this storage. The CLI raises it to 1,024.
+//!
 //! # Partitions
 //!
 //! A scan gets one partition per 65,536 rows (at most one per target partition). Use
