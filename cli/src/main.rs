@@ -162,7 +162,8 @@ pub async fn main() -> anyhow::Result<()> {
 async fn create_store(args: &Args) -> anyhow::Result<Store> {
     let location = Url::parse(&resolve_location(&args.storage.location)?)
         .context("Invalid object store URL")?;
-    let session_config = create_cli_session_config(&location)?;
+    let session_config =
+        create_cli_session_config(&args.storage.storage_type, &location)?;
     let rdf_fusion_options = session_config
         .rdf_fusion_options()
         .expect("RDF fusion options must be set")
@@ -235,8 +236,18 @@ async fn create_store(args: &Args) -> anyhow::Result<Store> {
     Ok(Store::new(context))
 }
 
-/// Creates the session config of the CLI for a store at `location`.
-fn create_cli_session_config(location: &Url) -> anyhow::Result<SessionConfig> {
+/// The most distinct values that a hash join passes as a list to the scan of a Vortex store.
+///
+/// The scan reads only the rows of the listed values. Without a list, it reads everything between
+/// the smallest and the largest value. The other storages keep DataFusion's default (150): longer
+/// lists made queries on Delta tables slower.
+const VORTEX_JOIN_LIST_MAX_VALUES: usize = 1024;
+
+/// Creates the session config of the CLI for a store of `storage_type` at `location`.
+fn create_cli_session_config(
+    storage_type: &cli::QuadStorageType,
+    location: &Url,
+) -> anyhow::Result<SessionConfig> {
     let mut config = session_config_from_env_for_rdf_fusion()?;
 
     // CLI-specific overrides
@@ -253,6 +264,16 @@ fn create_cli_session_config(location: &Url) -> anyhow::Result<SessionConfig> {
     // Bloom filters of Parquet storages are only cached in the data cache.
     if env::var("RDF_FUSION_STORAGE_PARQUET_DATA_CACHE_ENABLED").is_err() {
         config = config.set_str("rdf_fusion.storage.parquet.data_cache_enabled", "true")
+    }
+
+    if matches!(storage_type, cli::QuadStorageType::Vortex)
+        && env::var("DATAFUSION_OPTIMIZER_HASH_JOIN_INLIST_PUSHDOWN_MAX_DISTINCT_VALUES")
+            .is_err()
+    {
+        config
+            .options_mut()
+            .optimizer
+            .hash_join_inlist_pushdown_max_distinct_values = VORTEX_JOIN_LIST_MAX_VALUES;
     }
 
     Ok(config)
@@ -651,6 +672,21 @@ mod tests {
         assert!(!is_remote("file:///tmp/dataset/"));
         assert!(!is_remote("memory:///"));
         assert!(is_remote("s3a://bucket.endpoint/dataset/"));
+    }
+
+    #[test]
+    fn only_vortex_stores_get_longer_join_lists() {
+        let limit = |storage_type| {
+            let location = Url::parse("file:///tmp/store").unwrap();
+            let config = create_cli_session_config(&storage_type, &location).unwrap();
+            config
+                .options()
+                .optimizer
+                .hash_join_inlist_pushdown_max_distinct_values
+        };
+        assert_eq!(limit(cli::QuadStorageType::Vortex), 1024);
+        assert_eq!(limit(cli::QuadStorageType::DeltaQuads), 150);
+        assert_eq!(limit(cli::QuadStorageType::Parquet), 150);
     }
 
     #[test]
