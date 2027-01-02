@@ -149,6 +149,11 @@ impl DecodeObjectIdsNode {
         })
     }
 
+    /// Gets the input with the object IDs.
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
     /// Gets the columns to decode.
     pub fn columns_to_decode(&self) -> &[Column] {
         &self.columns

@@ -11,6 +11,7 @@ use rdf_fusion_common::{DFResult, StorageError};
 use rdf_fusion_extensions::RdfFusionContextView;
 use rdf_fusion_extensions::functions::{BuiltinName, FunctionName};
 use rdf_fusion_extensions::storage::{QuadStorage, QuadStorageSnapshot};
+use rdf_fusion_physical::aggregate_except::AggregateExceptPlanner;
 use rdf_fusion_physical::bgp::BgpPlanner;
 use rdf_fusion_physical::object_id::DecodeObjectIdsPlanner;
 use rdf_fusion_physical::paths::KleenePlusPathPlanner;
@@ -101,6 +102,7 @@ async fn build_extension_planners(
         .with_storage(Arc::clone(snapshot), context.encodings().clone());
     let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
         Arc::new(bgp_planner),
+        Arc::new(AggregateExceptPlanner),
         Arc::new(KleenePlusPathPlanner),
         Arc::new(RdfFilePlanner),
     ];

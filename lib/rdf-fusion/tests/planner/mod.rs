@@ -1,5 +1,6 @@
 pub use crate::common::StoreTestContext;
 
+mod aggregate_except;
 mod bgp;
 mod count;
 mod exists;

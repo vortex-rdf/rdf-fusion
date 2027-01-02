@@ -15,6 +15,7 @@
 
 extern crate core;
 
+pub mod aggregate_except;
 pub mod bgp;
 pub mod encoding;
 pub mod expr;
